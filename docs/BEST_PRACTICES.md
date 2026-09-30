@@ -37,7 +37,7 @@
 ## 2. Security & File System Permissions
 
 1. **Restricted Runtime Directories**:
-   * All runtime sockets, keys, and session states must live in `~/.agent-sign/`.
+   * All runtime sockets, keys, and session states must live in `~/.lisa/` (formerly `~/.agent-sign/`, which `lisad` migrates and leaves as a link).
    * Directory permissions: strictly `0700` (`rwx------`).
    * Private key file permissions: strictly `0600` (`rw-------`).
    * Sockets: strictly `0600` (`rw-------`) accessible only by the current user.

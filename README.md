@@ -1,4 +1,4 @@
-# Agent-Sign 🔏🤖
+# Lisa (formerly Agent-Sign) 🔏🤖
 
 **Deterministic AI Coding Agent Commit Signing & Identity Multiplexer for Any Toolchain**
 
@@ -8,6 +8,16 @@
 [![Security: Zero Blast Radius](https://img.shields.io/badge/security-zero%20blast%20radius-success.svg)]()
 
 > **Stop repetitive biometric/hardware prompts (1Password, Touch ID, YubiKey, or GPG smartcards) on every micro-commit your AI agent makes.** Give your coding agents their own verified GitHub/GitLab SSH sub-key with one-touch session leasing—without ever compromising your master hardware keys, personal credentials, or human commit attribution.
+
+> **agent-sign is now Lisa.** The programs are `lisad` (the service), `lisa`
+> (the command line), `lisa-ssh-sign` (the program git calls to sign), and
+> `lisa-git` (the wrapper installed as `git`). The old names `agent-signd`,
+> `agent-sign`, and `agent-git` still work as links, `AGENT_SIGN_*`
+> variables are still read (as aliases of `LISA_*`), and repositories'
+> `.agent-sign.toml` is still read (as is `.lisa.toml`). On its first start
+> `lisad` moves `~/.agent-sign` to `~/.lisa` and leaves `~/.agent-sign` as a
+> link, so the paths below that say `~/.agent-sign` keep working. Upgrading an
+> existing install: [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ---
 
@@ -49,7 +59,7 @@ When pairing with autonomous AI coding agents (**Claude Code**, **Cursor**, **Go
 | **VS Code / GitHub Copilot** | Microsoft | Terminal environment (`settings.json`) | **Zero-config** (installer auto-configures) |
 | **Windsurf** | Codeium | Terminal environment (`settings.json`) | **Zero-config** (installer auto-configures) |
 | **Devin / Codex / Custom Agents** | Any | Universal `$INSTALL_DIR/git` shim | **Zero-config** via PATH |
-| **CI / Docker / DevContainers** | Any | `--auto-approve` / Environment variable | Set `AGENT_SIGN_AUTO_APPROVE=1` |
+| **CI / Docker / DevContainers** | Any | `--auto-approve` / Environment variable | Set `LISA_AUTO_APPROVE=1` (or `AGENT_SIGN_AUTO_APPROVE=1`) |
 
 ---
 
@@ -75,7 +85,7 @@ The installer automatically:
 - Auto-detects your existing signing toolchain (1Password `op-ssh-sign`, YubiKey, GPG, OpenSSH `ssh-keygen`).
 - Generates `~/.agent-sign/config.toml` with the correct fallback configuration.
 - Registers the agent key in your Git `allowed_signers` file for local verification.
-- Installs and activates `agent-signd` as a background user service (launchd on macOS, systemd on Linux).
+- Installs and activates `lisad` (started as `agent-signd`, a link to it) as a background user service (launchd on macOS, systemd on Linux). On first start it moves `~/.agent-sign` to `~/.lisa` and leaves a link.
 - **Auto-configures your environment**:
   - Injects PATH into your shell profiles (`~/.zshrc`, `~/.zprofile`, `~/.bashrc`, `~/.bash_profile`).
   - Injects terminal environment into IDE settings (Cursor, VS Code, Windsurf).
@@ -152,12 +162,12 @@ Click **Approve**. All subsequent commits for the next 2 hours sign silently in 
 
 ### The Three Components
 
-1. **`agent-signd` (Credential & Mandate Daemon)**:
+1. **`lisad`, formerly `agent-signd` (Credential & Mandate Daemon)**:
    A lightweight background daemon running via launchd (macOS) or systemd (Linux). It holds the dedicated Ed25519 agent private key, manages **persistent worker identity mandates** (persisted across agent crashes and system reboots), guards protected branches (`main`/`master`), and applies sliding-window rate limiting.
-2. **`agent-sign` (`gpg.ssh.program` Multiplexer & CLI)**:
-   Registered in Git as your SSH signing program and available as a management CLI (`agent-sign leases`, `agent-sign revoke`, `agent-sign doctor`). If a commit lacks an agent event token, it delegates directly to your configured personal signing program (e.g. 1Password `op-ssh-sign`, YubiKey, or `/usr/bin/ssh-keygen`). If an agent token is present, it validates the lease mandate and signs with the agent sub-key.
-3. **`agent-git` (Environment Interceptor & Attribution Engine)**:
-   Installed in the agent's tool PATH as `git`. When an agent executes `git commit`, `agent-git` requests a single-use token from `agent-signd`, injects attribution metadata, and invokes real git.
+2. **`lisa-ssh-sign` and `lisa`, formerly `agent-sign` (`gpg.ssh.program` Multiplexer & CLI)**:
+   `lisa-ssh-sign` is registered in Git as your SSH signing program; `lisa` is the management CLI (`lisa leases`, `lisa revoke`, `lisa doctor`) and also accepts the signing arguments, as `agent-sign` did. If a commit lacks an agent event token, it delegates directly to your configured personal signing program (e.g. 1Password `op-ssh-sign`, YubiKey, or `/usr/bin/ssh-keygen`). If an agent token is present, it validates the lease mandate and signs with the agent sub-key.
+3. **`lisa-git`, formerly `agent-git` (Environment Interceptor & Attribution Engine)**:
+   Installed in the agent's tool PATH as `git`. When an agent executes `git commit`, `lisa-git` requests a single-use token from `lisad`, injects attribution metadata, and invokes real git.
 
 ### The 100% Human Isolation Invariant
 `agent-sign` strictly guarantees that your manual human commits are never signed as an agent:
@@ -183,7 +193,7 @@ Click **Approve**. All subsequent commits for the next 2 hours sign silently in 
 
 ## Configuration Reference
 
-Configuration is managed in `~/.agent-sign/config.toml` (or at repo root in `.agent-sign.toml`):
+Configuration is managed in `~/.lisa/config.toml` (`~/.agent-sign/config.toml` before migration; the format is unchanged), or at repo root in `.lisa.toml` or `.agent-sign.toml`:
 
 ```toml
 # Agent-Sign Configuration
@@ -241,26 +251,26 @@ fallback_program = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
 ## CLI Cheatsheet & Day-to-Day Commands
 
 ```bash
-# List all active worker identity mandates & leases
-agent-sign leases
+# List all active worker identity mandates & leases (agent-sign leases also works)
+lisa leases
 
 # Check daemon health and view active leases
-agent-sign status
+lisa status
 
 # Revoke an active mandate for a specific repository
-agent-sign revoke <repo>
+lisa revoke <repo>
 
 # Revoke all active agent mandates immediately
-agent-sign revoke --all
+lisa revoke --all
 
 # Run full system diagnostics and security health audit
-agent-sign doctor
+lisa doctor
 
 # Run an ephemeral 2-minute sandbox demo
 ./scripts/demo-sandbox.sh
 
 # Manually generate or verify keypairs
-agent-signd setup
+lisad setup
 
 # Stop or restart the daemon
 pkill -f agent-signd
@@ -284,12 +294,12 @@ Yes. The agent private key is restricted by file permissions (`0600`) and direct
 **No.** `agent-sign` enforces strict human isolation. When you type `git commit` in your interactive terminal, `agent-git` detects an active TTY on both stdin and stdout and immediately executes your system git. When you click "Commit" in an IDE GUI (VS Code / Cursor), the GUI does not pass an agent event token, routing directly to your personal signing program (e.g. 1Password Touch ID).
 
 ### What if I want to commit to `main` branch with an agent?
-By default, commits to `main` and `master` are blocked to prevent automated mistakes in production. You can enable main branch commits by setting `allow_main_branch = true` in `~/.agent-sign/config.toml` or running with `AGENT_SIGN_ALLOW_MAIN=1`.
+By default, commits to `main` and `master` are blocked to prevent automated mistakes in production. You can enable main branch commits by setting `allow_main_branch = true` in `~/.lisa/config.toml` or running with `LISA_ALLOW_MAIN=1` (`AGENT_SIGN_ALLOW_MAIN=1` also works).
 
 ### Can I use Agent-Sign in CI/CD, DevContainers, or Docker?
 Yes! In headless environments where desktop GUI prompts are unavailable, set:
 ```bash
-export AGENT_SIGN_AUTO_APPROVE=1
+export LISA_AUTO_APPROVE=1   # AGENT_SIGN_AUTO_APPROVE=1 also works
 ```
 Or start the daemon with `--auto-approve`. The daemon will automatically grant session leases without prompting.
 

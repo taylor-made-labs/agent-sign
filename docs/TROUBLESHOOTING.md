@@ -1,5 +1,10 @@
 # Agent-Sign: Troubleshooting & Environmental Edge Cases
 
+> agent-sign is now Lisa. The commands and paths below still work: the old
+> program names are links to `lisa`, `lisad`, and `lisa-git`, `AGENT_SIGN_*`
+> variables are still read, and `~/.agent-sign` is a link to `~/.lisa` once
+> `lisad` has started. See [MIGRATION.md](MIGRATION.md).
+
 This guide provides tested, step-by-step solutions for common edge cases across different operating systems, security hardware, secret managers, and container runtimes.
 
 ---

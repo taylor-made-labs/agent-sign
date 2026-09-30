@@ -1,5 +1,10 @@
 # SPECIFICATION: Agent-Sign (Deterministic AI Agent Git Commit Signing & Identity)
 
+> agent-sign is now Lisa: `agent-signd` → `lisad`, `agent-sign` → `lisa-ssh-sign`
+> (signing) and `lisa` (CLI), `agent-git` → `lisa-git`, `~/.agent-sign` →
+> `~/.lisa` (the old names and path remain as links). This specification is
+> otherwise unchanged; see [docs/MIGRATION.md](docs/MIGRATION.md).
+
 - **Status**: Draft / RFC
 - **Date**: 2026-09-25
 - **Methodology**: Spec-Driven Development (SDD) & Test-Driven Development (TDD)
@@ -96,7 +101,7 @@ The following invariants MUST be verified by automated tests and MUST NEVER be v
   2. If command is `commit`:
      - Queries local daemon at `~/.agent-sign/daemon.sock` to obtain an ephemeral single-use `AGENT_EVENT_TOKEN`.
      - Appends or injects `AGENT_EVENT_TOKEN=<token>` into the environment for this specific execution.
-     - Injects custom git configuration overrides (`-c gpg.ssh.program=~/.agent-sign/bin/agent-sign`).
+     - Injects custom git configuration overrides (`-c gpg.ssh.program=<bin>/lisa-ssh-sign`, next to the wrapper; `agent-sign` if only the old name is installed).
      - Execs real `git commit` with the modified environment.
 
 ### 4.2. Component B: Signing Multiplexer (`agent-sign`)
@@ -117,7 +122,7 @@ The following invariants MUST be verified by automated tests and MUST NEVER be v
 
 ### 4.3. Component C: Local Daemon & Lease Engine (`agent-signd`)
 - **Socket**: `~/.agent-sign/daemon.sock`
-- **Role**: Manages persistent worker identity mandates, timed leases, rate limits, audit telemetry, and user authorization prompts. Persisted at `~/.agent-sign/leases.json` (0600 permissions, atomic rename updates).
+- **Role**: Manages persistent worker identity mandates, timed leases, rate limits, audit telemetry, and user authorization prompts. Persisted at `~/.lisa/leases.json`, formerly `~/.agent-sign/leases.json` (0600 permissions, atomic rename updates).
 - **Data Structures**:
   ```yaml
   Lease:
@@ -168,7 +173,7 @@ auto_approve = false
 
 #### Attribution Mode Behaviors:
 - **`split`**: Sets `GIT_AUTHOR_NAME` to agent name/email, sets `GIT_COMMITTER_NAME` to human name/email. Signature made with Agent Sub-Key. Result on GitHub: *"Agent authored and Human committed (Verified)"*.
-- **`trailers`**: Leaves Author and Committer as human. Injects `Co-Authored-By: Agent <email>` and `X-Agent-Signer: agent-sign/v0.1` into the commit message. Result on GitHub: *"Human committed (Verified) with Agent co-author"*.
+- **`trailers`**: Leaves Author and Committer as human. Injects `Co-Authored-By: Agent <email>` and `X-Agent-Signer: lisa/v0.1` (formerly `agent-sign/v0.1`) into the commit message. Result on GitHub: *"Human committed (Verified) with Agent co-author"*.
 - **`alias`**: Sets Committer and Author to `Human (Agent) <developer+agent@example.com>`.
 
 ---
