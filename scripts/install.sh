@@ -189,8 +189,20 @@ if [ ! -f "$CONFIG_FILE" ]; then
 # Documentation: https://github.com/taylor-made-labs/agent-sign
 
 [security]
-# Session lease duration before re-approval is needed
+# Lease mode: "identity" (default persistent worker mandate), "timed" (wall-clock TTL), or "process"
+lease_mode = "identity"
+
+# Lease scope: "branch" (default, bound to approved task branch) or "repo" (all non-protected branches)
+lease_scope = "branch"
+
+# Wall-clock duration used if lease_mode is set to "timed"
 default_lease_duration = "2h"
+
+# Optional hard maximum ceiling duration for identity leases (e.g. "24h", "7d")
+# max_lease_ceiling = "24h"
+
+# Automatically revoke lease when branch is deleted or merged
+auto_revoke_on_branch_delete = true
 
 # Protect production branches (agent commits blocked unless overridden)
 allow_main_branch = false
