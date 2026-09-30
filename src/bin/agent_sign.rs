@@ -17,6 +17,15 @@ fn main() -> ExitCode {
         if first_arg == "doctor" {
             return run_doctor();
         }
+        if first_arg == "leases" || first_arg == "list-leases" {
+            return run_leases();
+        }
+        if first_arg == "status" {
+            return run_status();
+        }
+        if first_arg == "revoke" {
+            return run_revoke(&args[2..]);
+        }
         if first_arg == "--version" || first_arg == "-v" || first_arg == "-V" {
             println!("agent-sign {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
@@ -159,10 +168,214 @@ fn print_help() {
     println!("Agent-Sign: Deterministic Git Commit Signing & Identity Multiplexer for AI Agents");
     println!();
     println!("USAGE:");
-    println!("  agent-sign <git-ssh-args...>    (Used internally by Git as gpg.ssh.program)");
-    println!("  agent-sign doctor               (Run full system diagnostics and check health)");
-    println!("  agent-sign --version            (Show version)");
-    println!("  agent-sign --help               (Show this message)");
+    println!("  agent-sign <git-ssh-args...>       (Used internally by Git as gpg.ssh.program)");
+    println!("  agent-sign leases                  (List active worker identity mandates / leases)");
+    println!("  agent-sign status                  (Check daemon health and list active leases)");
+    println!("  agent-sign revoke <repo>           (Revoke active lease for a specific repository)");
+    println!("  agent-sign revoke --all            (Revoke all active agent leases)");
+    println!("  agent-sign doctor                  (Run full system diagnostics and check health)");
+    println!("  agent-sign --version               (Show version)");
+    println!("  agent-sign --help                  (Show this message)");
+}
+
+fn run_leases() -> ExitCode {
+    let socket_path = env::var("AGENT_SIGN_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_socket_path());
+
+    match send_request(&socket_path, &Request::ListLeases) {
+        Ok(Response::LeaseList { leases }) => {
+            if leases.is_empty() {
+                println!("No active agent leases found.");
+                return ExitCode::SUCCESS;
+            }
+
+            println!(
+                "\x1b[1m{:<24} {:<20} {:<12} {:<14} {:<18} {:<8}\x1b[0m",
+                "REPOSITORY", "BRANCH / SCOPE", "MODE", "GRANTED", "EXPIRES", "COMMITS"
+            );
+            println!("{}", "─".repeat(98));
+
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+
+            for lease in leases {
+                let granted_desc = format_relative_time(now.saturating_sub(lease.granted_at_epoch));
+                let expires_desc = match lease.expires_in_secs {
+                    Some(rem) => format!("in {}", format_relative_time(rem)),
+                    None => "indefinite (lifetime)".to_string(),
+                };
+                let branch_display = if lease.branch.is_empty() || lease.branch == "*" {
+                    "(all branches)".to_string()
+                } else {
+                    lease.branch
+                };
+
+                println!(
+                    "{:<24} {:<20} {:<12} {:<14} {:<18} {:<8}",
+                    truncate_str(&lease.repo, 22),
+                    truncate_str(&branch_display, 18),
+                    lease.mode,
+                    format!("{} ago", granted_desc),
+                    expires_desc,
+                    lease.commit_count
+                );
+            }
+            println!();
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Error { message }) => {
+            eprintln!("[agent-sign] Daemon error: {}", message);
+            ExitCode::from(1)
+        }
+        Ok(other) => {
+            eprintln!("[agent-sign] Unexpected daemon response: {:?}", other);
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!(
+                "[agent-sign] Failed to communicate with daemon at {}: {}",
+                socket_path.display(),
+                e
+            );
+            eprintln!("[agent-sign] Ensure `agent-signd` is running.");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_status() -> ExitCode {
+    let socket_path = env::var("AGENT_SIGN_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_socket_path());
+
+    match send_request(&socket_path, &Request::Ping) {
+        Ok(Response::Pong) | Ok(Response::Success) => {
+            println!(
+                "\x1b[32m✓\x1b[0m Daemon is active and healthy (socket: {})\n",
+                socket_path.display()
+            );
+            run_leases()
+        }
+        Ok(other) => {
+            println!("\x1b[33m⚠\x1b[0m Daemon responded unexpectedly: {:?}\n", other);
+            run_leases()
+        }
+        Err(e) => {
+            eprintln!(
+                "\x1b[31m✗\x1b[0m Daemon is not running or unreachable: {}",
+                e
+            );
+            eprintln!("  Socket: {}", socket_path.display());
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn run_revoke(args: &[String]) -> ExitCode {
+    let socket_path = env::var("AGENT_SIGN_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| default_socket_path());
+
+    let mut all = false;
+    let mut repo = String::new();
+    let mut branch = None;
+
+    let mut idx = 0;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--all" | "-a" => {
+                all = true;
+            }
+            "--branch" | "-b" => {
+                if idx + 1 < args.len() {
+                    branch = Some(args[idx + 1].clone());
+                    idx += 1;
+                }
+            }
+            r if !r.starts_with('-') => {
+                if repo.is_empty() {
+                    repo = r.to_string();
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
+    }
+
+    if !all && repo.is_empty() {
+        eprintln!("Usage: agent-sign revoke <repo> [--branch <branch>]");
+        eprintln!("       agent-sign revoke --all");
+        return ExitCode::from(1);
+    }
+
+    let req = Request::RevokeLease {
+        repo: repo.clone(),
+        branch,
+        all,
+    };
+    match send_request(&socket_path, &req) {
+        Ok(Response::Success) => {
+            if all {
+                println!("\x1b[32m✓\x1b[0m All active agent leases revoked.");
+            } else {
+                println!("\x1b[32m✓\x1b[0m Lease revoked for repository '{}'.", repo);
+            }
+            ExitCode::SUCCESS
+        }
+        Ok(Response::Error { message }) => {
+            eprintln!("\x1b[31m✗\x1b[0m Revocation failed: {}", message);
+            ExitCode::from(1)
+        }
+        Ok(other) => {
+            eprintln!("[agent-sign] Unexpected daemon response: {:?}", other);
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!(
+                "[agent-sign] Failed to communicate with daemon at {}: {}",
+                socket_path.display(),
+                e
+            );
+            eprintln!("[agent-sign] Ensure `agent-signd` is running.");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn format_relative_time(secs: u64) -> String {
+    if secs < 60 {
+        format!("{}s", secs)
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        let hours = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        if mins == 0 {
+            format!("{}h", hours)
+        } else {
+            format!("{}h {}m", hours, mins)
+        }
+    } else {
+        let days = secs / 86400;
+        let hours = (secs % 86400) / 3600;
+        if hours == 0 {
+            format!("{}d", days)
+        } else {
+            format!("{}d {}h", days, hours)
+        }
+    }
+}
+
+fn truncate_str(s: &str, max_len: usize) -> String {
+    if s.chars().count() > max_len {
+        let truncated: String = s.chars().take(max_len.saturating_sub(1)).collect();
+        format!("{}…", truncated)
+    } else {
+        s.to_string()
+    }
 }
 
 fn run_doctor() -> ExitCode {
@@ -320,6 +533,83 @@ fn run_doctor() -> ExitCode {
                 }
             }
         }
+    }
+
+    // 7. Check Directory Permissions & Lease Persistence Storage
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let agent_dir = home.join(".agent-sign");
+    if agent_dir.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = fs::metadata(&agent_dir) {
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode & 0o077 != 0 {
+                    println!(
+                        "  \x1b[33m⚠\x1b[0m ~/.agent-sign permissions are {:04o} (recommended 0700)",
+                        mode
+                    );
+                    warnings += 1;
+                }
+            }
+        }
+    }
+
+    let leases_file = agent_dir.join("leases.json");
+    if leases_file.exists() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(metadata) = fs::metadata(&leases_file) {
+                let mode = metadata.permissions().mode() & 0o777;
+                if mode != 0o600 {
+                    println!(
+                        "  \x1b[33m⚠\x1b[0m Lease storage permissions are {:04o} (expected 0600) at {}",
+                        mode,
+                        leases_file.display()
+                    );
+                    warnings += 1;
+                }
+            }
+        }
+
+        match fs::read_to_string(&leases_file) {
+            Ok(content) => {
+                match serde_json::from_str::<serde_json::Value>(&content) {
+                    Ok(val) => {
+                        let count = val.as_object().map(|o| o.len()).unwrap_or(0);
+                        println!(
+                            "  \x1b[32m✓\x1b[0m Persistent lease storage verified: {} ({} mandate(s))",
+                            leases_file.display(),
+                            count
+                        );
+                        passes += 1;
+                    }
+                    Err(e) => {
+                        println!(
+                            "  \x1b[31m✗\x1b[0m Lease storage file corrupted: {} ({})",
+                            leases_file.display(),
+                            e
+                        );
+                        failures += 1;
+                    }
+                }
+            }
+            Err(e) => {
+                println!(
+                    "  \x1b[31m✗\x1b[0m Could not read lease storage file: {}",
+                    e
+                );
+                failures += 1;
+            }
+        }
+    } else {
+        println!(
+            "  \x1b[32m✓\x1b[0m Persistent lease storage ready (will initialize on first lease grant)"
+        );
+        passes += 1;
     }
 
     println!();
