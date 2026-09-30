@@ -93,17 +93,15 @@ impl LeaseEngine {
 
     pub fn new_with_storage(policy: LeasePolicy, storage_path: Option<PathBuf>) -> Self {
         let mut leases = HashMap::new();
-        if let Some(ref path) = storage_path {
-            if path.exists() {
-                if let Ok(content) = fs::read_to_string(path) {
-                    if let Ok(loaded) = serde_json::from_str::<HashMap<String, Lease>>(&content) {
-                        // Prune expired leases upon loading
-                        for (k, v) in loaded {
-                            if !v.is_expired() {
-                                leases.insert(k, v);
-                            }
-                        }
-                    }
+        if let Some(ref path) = storage_path
+            && path.exists()
+            && let Ok(content) = fs::read_to_string(path)
+            && let Ok(loaded) = serde_json::from_str::<HashMap<String, Lease>>(&content)
+        {
+            // Prune expired leases upon loading
+            for (k, v) in loaded {
+                if !v.is_expired() {
+                    leases.insert(k, v);
                 }
             }
         }
@@ -133,23 +131,23 @@ impl LeaseEngine {
         }
 
         let tmp_path = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-        if let Ok(json) = serde_json::to_string_pretty(&self.leases) {
-            if fs::write(&tmp_path, json).is_ok() {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
-                }
-                let _ = fs::rename(&tmp_path, path);
+        if let Ok(json) = serde_json::to_string_pretty(&self.leases)
+            && fs::write(&tmp_path, json).is_ok()
+        {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
             }
+            let _ = fs::rename(&tmp_path, path);
         }
     }
 
     pub fn get_active_lease(&self, repo: &str) -> Option<&Lease> {
-        if let Some(lease) = self.leases.get(repo) {
-            if !lease.is_expired() {
-                return Some(lease);
-            }
+        if let Some(lease) = self.leases.get(repo)
+            && !lease.is_expired()
+        {
+            return Some(lease);
         }
         None
     }
@@ -192,9 +190,7 @@ impl LeaseEngine {
                 // If a max ceiling is configured, enforce it; otherwise indefinite
                 self.policy.max_ceiling.map(|c| now + c.as_secs())
             }
-            LeaseMode::Timed | LeaseMode::Process => {
-                Some(now + self.policy.default_ttl.as_secs())
-            }
+            LeaseMode::Timed | LeaseMode::Process => Some(now + self.policy.default_ttl.as_secs()),
         };
 
         let lease = Lease {
@@ -259,9 +255,7 @@ impl LeaseEngine {
 
     pub fn get_status(&self, repo: &str) -> (bool, Option<String>, Option<String>, Option<u64>) {
         if let Some(lease) = self.get_active_lease(repo) {
-            let remaining = lease
-                .time_remaining_secs()
-                .unwrap_or(u64::MAX); // Indefinite identity leases report max remaining
+            let remaining = lease.time_remaining_secs().unwrap_or(u64::MAX); // Indefinite identity leases report max remaining
             (
                 true,
                 Some(lease.id.clone()),
@@ -289,7 +283,7 @@ impl LeaseEngine {
                 });
             }
         }
-        list.sort_by(|a, b| b.last_used_epoch.cmp(&a.last_used_epoch));
+        list.sort_by_key(|a| std::cmp::Reverse(a.last_used_epoch));
         list
     }
 

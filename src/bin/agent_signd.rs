@@ -300,7 +300,8 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 let auto = st.auto_approve;
                 let mode = format!("{:?}", st.lease_engine.policy.mode).to_lowercase();
                 if let Some(lease) = st.lease_engine.get_active_lease(&repo) {
-                    let branch_matches = lease.scope == agent_sign::config::LeaseScope::Repo || lease.branch == branch;
+                    let branch_matches = lease.scope == agent_sign::config::LeaseScope::Repo
+                        || lease.branch == branch;
                     (
                         true,
                         branch_matches,
@@ -434,7 +435,11 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
             let leases = st.lease_engine.list_leases();
             Response::LeaseList { leases }
         }
-        Request::RevokeLease { repo, branch: _, all } => {
+        Request::RevokeLease {
+            repo,
+            branch: _,
+            all,
+        } => {
             let mut st = state.lock().unwrap();
             if all {
                 st.lease_engine.revoke_all();

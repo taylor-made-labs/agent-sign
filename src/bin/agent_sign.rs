@@ -169,9 +169,13 @@ fn print_help() {
     println!();
     println!("USAGE:");
     println!("  agent-sign <git-ssh-args...>       (Used internally by Git as gpg.ssh.program)");
-    println!("  agent-sign leases                  (List active worker identity mandates / leases)");
+    println!(
+        "  agent-sign leases                  (List active worker identity mandates / leases)"
+    );
     println!("  agent-sign status                  (Check daemon health and list active leases)");
-    println!("  agent-sign revoke <repo>           (Revoke active lease for a specific repository)");
+    println!(
+        "  agent-sign revoke <repo>           (Revoke active lease for a specific repository)"
+    );
     println!("  agent-sign revoke --all            (Revoke all active agent leases)");
     println!("  agent-sign doctor                  (Run full system diagnostics and check health)");
     println!("  agent-sign --version               (Show version)");
@@ -260,7 +264,10 @@ fn run_status() -> ExitCode {
             run_leases()
         }
         Ok(other) => {
-            println!("\x1b[33m⚠\x1b[0m Daemon responded unexpectedly: {:?}\n", other);
+            println!(
+                "\x1b[33m⚠\x1b[0m Daemon responded unexpectedly: {:?}\n",
+                other
+            );
             run_leases()
         }
         Err(e) => {
@@ -295,10 +302,8 @@ fn run_revoke(args: &[String]) -> ExitCode {
                     idx += 1;
                 }
             }
-            r if !r.starts_with('-') => {
-                if repo.is_empty() {
-                    repo = r.to_string();
-                }
+            r if !r.starts_with('-') && repo.is_empty() => {
+                repo = r.to_string();
             }
             _ => {}
         }
@@ -576,27 +581,25 @@ fn run_doctor() -> ExitCode {
         }
 
         match fs::read_to_string(&leases_file) {
-            Ok(content) => {
-                match serde_json::from_str::<serde_json::Value>(&content) {
-                    Ok(val) => {
-                        let count = val.as_object().map(|o| o.len()).unwrap_or(0);
-                        println!(
-                            "  \x1b[32m✓\x1b[0m Persistent lease storage verified: {} ({} mandate(s))",
-                            leases_file.display(),
-                            count
-                        );
-                        passes += 1;
-                    }
-                    Err(e) => {
-                        println!(
-                            "  \x1b[31m✗\x1b[0m Lease storage file corrupted: {} ({})",
-                            leases_file.display(),
-                            e
-                        );
-                        failures += 1;
-                    }
+            Ok(content) => match serde_json::from_str::<serde_json::Value>(&content) {
+                Ok(val) => {
+                    let count = val.as_object().map(|o| o.len()).unwrap_or(0);
+                    println!(
+                        "  \x1b[32m✓\x1b[0m Persistent lease storage verified: {} ({} mandate(s))",
+                        leases_file.display(),
+                        count
+                    );
+                    passes += 1;
                 }
-            }
+                Err(e) => {
+                    println!(
+                        "  \x1b[31m✗\x1b[0m Lease storage file corrupted: {} ({})",
+                        leases_file.display(),
+                        e
+                    );
+                    failures += 1;
+                }
+            },
             Err(e) => {
                 println!(
                     "  \x1b[31m✗\x1b[0m Could not read lease storage file: {}",

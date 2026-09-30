@@ -19,8 +19,7 @@ fn test_identity_lease_persists_across_daemon_restarts() {
 
     // 1. Initial Daemon Session
     {
-        let mut engine =
-            LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
+        let mut engine = LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
 
         assert!(!engine.has_active_lease("corp/repo-a"));
 
@@ -46,8 +45,7 @@ fn test_identity_lease_persists_across_daemon_restarts() {
 
     // 2. Restarted Daemon Session (New process instance loading same file)
     {
-        let mut engine =
-            LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
+        let mut engine = LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
 
         // Mandate must still be active with zero re-prompting
         assert!(engine.has_active_lease("corp/repo-a"));
@@ -79,8 +77,7 @@ fn test_explicit_revocation_persists_across_restarts() {
 
     // Grant and then explicitly revoke
     {
-        let mut engine =
-            LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
+        let mut engine = LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
         engine.grant_lease("corp/repo-b", "feat/bugfix", "Fixing bug");
         assert!(engine.has_active_lease("corp/repo-b"));
 
@@ -91,8 +88,7 @@ fn test_explicit_revocation_persists_across_restarts() {
 
     // Restart daemon - revocation must remain enforced
     {
-        let mut engine =
-            LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
+        let mut engine = LeaseEngine::new_with_storage(policy.clone(), Some(storage_file.clone()));
         assert!(!engine.has_active_lease("corp/repo-b"));
 
         // Issuing token must fail closed
@@ -118,7 +114,11 @@ fn test_identity_lease_ceiling_enforcement() {
     assert!(lease.expires_at_secs.is_some());
 
     // Initially valid
-    assert!(engine.issue_commit_token("corp/repo-c", "feat/ceiling-test").is_ok());
+    assert!(
+        engine
+            .issue_commit_token("corp/repo-c", "feat/ceiling-test")
+            .is_ok()
+    );
 
     // Wait for ceiling to elapse
     sleep(Duration::from_millis(1100));
@@ -142,7 +142,11 @@ fn test_lease_scope_branch_vs_repo() {
         let mut engine = LeaseEngine::new(policy);
         engine.grant_lease("corp/repo-d", "feat/branch-a", "Task A");
 
-        assert!(engine.issue_commit_token("corp/repo-d", "feat/branch-a").is_ok());
+        assert!(
+            engine
+                .issue_commit_token("corp/repo-d", "feat/branch-a")
+                .is_ok()
+        );
         let wrong_branch = engine.issue_commit_token("corp/repo-d", "feat/branch-b");
         assert!(wrong_branch.is_err());
         assert!(wrong_branch.unwrap_err().contains("was granted for branch"));
@@ -158,9 +162,17 @@ fn test_lease_scope_branch_vs_repo() {
         let mut engine = LeaseEngine::new(policy);
         engine.grant_lease("corp/repo-d", "feat/branch-a", "Task A");
 
-        assert!(engine.issue_commit_token("corp/repo-d", "feat/branch-a").is_ok());
+        assert!(
+            engine
+                .issue_commit_token("corp/repo-d", "feat/branch-a")
+                .is_ok()
+        );
         // Different branch works without re-prompt or switch!
-        assert!(engine.issue_commit_token("corp/repo-d", "feat/branch-b").is_ok());
+        assert!(
+            engine
+                .issue_commit_token("corp/repo-d", "feat/branch-b")
+                .is_ok()
+        );
     }
 }
 
