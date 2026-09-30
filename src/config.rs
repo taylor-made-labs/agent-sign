@@ -113,10 +113,35 @@ impl Default for HumanConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LeaseMode {
+    #[default]
+    Identity,
+    Timed,
+    Process,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum LeaseScope {
+    #[default]
+    Branch,
+    Repo,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
+    #[serde(default)]
+    pub lease_mode: LeaseMode,
+    #[serde(default)]
+    pub lease_scope: LeaseScope,
     #[serde(default = "default_lease_duration_str")]
     pub default_lease_duration: String,
+    #[serde(default = "default_max_lease_ceiling")]
+    pub max_lease_ceiling: String,
+    #[serde(default = "default_true")]
+    pub auto_revoke_on_branch_delete: bool,
     #[serde(default = "default_block_branches")]
     pub block_branches: Vec<String>,
     #[serde(default)]
@@ -137,6 +162,10 @@ pub struct SecurityConfig {
 
 fn default_lease_duration_str() -> String {
     "2h".to_string()
+}
+
+fn default_max_lease_ceiling() -> String {
+    "none".to_string()
 }
 
 fn default_block_branches() -> Vec<String> {
@@ -165,7 +194,11 @@ fn default_max_diff_lines() -> usize {
 impl Default for SecurityConfig {
     fn default() -> Self {
         Self {
+            lease_mode: LeaseMode::default(),
+            lease_scope: LeaseScope::default(),
             default_lease_duration: default_lease_duration_str(),
+            max_lease_ceiling: default_max_lease_ceiling(),
+            auto_revoke_on_branch_delete: true,
             block_branches: default_block_branches(),
             allow_main_branch: false,
             allow_branch_switching: true,
@@ -181,6 +214,15 @@ impl Default for SecurityConfig {
 impl SecurityConfig {
     pub fn lease_duration(&self) -> Duration {
         parse_duration_string(&self.default_lease_duration).unwrap_or(Duration::from_secs(7200))
+    }
+
+    pub fn max_ceiling_duration(&self) -> Option<Duration> {
+        let s = self.max_lease_ceiling.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("none") {
+            None
+        } else {
+            parse_duration_string(s)
+        }
     }
 }
 
@@ -297,6 +339,27 @@ impl Config {
 
         if let Ok(val) = std::env::var("AGENT_SIGN_AUTO_APPROVE") {
             config.security.auto_approve = val == "1" || val.eq_ignore_ascii_case("true");
+        }
+
+        if let Ok(val) = std::env::var("AGENT_SIGN_LEASE_MODE") {
+            match val.to_lowercase().as_str() {
+                "identity" => config.security.lease_mode = LeaseMode::Identity,
+                "timed" => config.security.lease_mode = LeaseMode::Timed,
+                "process" => config.security.lease_mode = LeaseMode::Process,
+                _ => {}
+            }
+        }
+
+        if let Ok(val) = std::env::var("AGENT_SIGN_LEASE_SCOPE") {
+            match val.to_lowercase().as_str() {
+                "branch" => config.security.lease_scope = LeaseScope::Branch,
+                "repo" => config.security.lease_scope = LeaseScope::Repo,
+                _ => {}
+            }
+        }
+
+        if let Ok(val) = std::env::var("AGENT_SIGN_MAX_LEASE_CEILING") {
+            config.security.max_lease_ceiling = val;
         }
 
         if let Ok(val) = std::env::var("AGENT_SIGN_MODE") {

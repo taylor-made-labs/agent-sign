@@ -142,6 +142,26 @@ fn run_status(custom_socket: Option<&Path>) -> Result<(), Box<dyn std::error::Er
         other => println!("Unexpected daemon response: {:?}", other),
     }
 
+    if let Ok(Response::LeaseList { leases }) =
+        agent_sign::protocol::send_request(&socket_path, &Request::ListLeases)
+    {
+        if leases.is_empty() {
+            println!("Active Leases: None");
+        } else {
+            println!("\nActive Leases ({}):", leases.len());
+            for lease in leases {
+                let exp_str = match lease.expires_in_secs {
+                    Some(s) => format!("expires in {}s", s),
+                    None => "indefinite (lifetime)".to_string(),
+                };
+                println!(
+                    "  - [{}] {} ({}) - {} commits [{}]",
+                    lease.mode, lease.repo, lease.branch, lease.commit_count, exp_str
+                );
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -195,16 +215,21 @@ fn run_daemon(
 
     let effective_auto_approve = auto_approve || config.security.auto_approve;
 
+    let storage_path = socket_path.parent().map(|p| p.join("leases.json"));
     let policy = LeasePolicy {
+        mode: config.security.lease_mode,
+        scope: config.security.lease_scope,
         default_ttl: config.security.lease_duration(),
+        max_ceiling: config.security.max_ceiling_duration(),
         block_branches: config.security.block_branches.clone(),
         allow_main_branch: config.security.allow_main_branch,
         allow_branch_switching: config.security.allow_branch_switching,
         max_commits_per_minute: config.security.max_commits_per_minute,
+        auto_revoke_on_branch_delete: config.security.auto_revoke_on_branch_delete,
     };
 
     let state = Arc::new(Mutex::new(DaemonState {
-        lease_engine: LeaseEngine::new(policy),
+        lease_engine: LeaseEngine::new_with_storage(policy, storage_path),
         keypair,
         _config: config,
         valid_tokens: HashMap::new(),
@@ -267,16 +292,25 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
             repo,
             branch,
             intent,
-            duration_secs,
+            duration_secs: _,
         } => {
             // Check active lease state without holding lock across UI dialog
-            let (has_lease, same_branch, lease_id, auto_approve_val) = {
+            let (has_lease, same_branch, lease_id, lease_exp, auto_approve_val, mode_str) = {
                 let st = state.lock().unwrap();
                 let auto = st.auto_approve;
+                let mode = format!("{:?}", st.lease_engine.policy.mode).to_lowercase();
                 if let Some(lease) = st.lease_engine.get_active_lease(&repo) {
-                    (true, lease.branch == branch, Some(lease.id.clone()), auto)
+                    let branch_matches = lease.scope == agent_sign::config::LeaseScope::Repo || lease.branch == branch;
+                    (
+                        true,
+                        branch_matches,
+                        Some(lease.id.clone()),
+                        lease.expires_at_secs,
+                        auto,
+                        mode,
+                    )
                 } else {
-                    (false, false, None, auto)
+                    (false, false, None, None, auto, mode)
                 }
             };
 
@@ -284,7 +318,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 if same_branch {
                     Response::LeaseGranted {
                         lease_id: lease_id.unwrap_or_else(|| "active".to_string()),
-                        expires_at_secs: duration_secs.unwrap_or(7200),
+                        expires_at_secs: lease_exp.unwrap_or(u64::MAX),
                     }
                 } else {
                     // Branch has switched! Check if policy allows branch switching
@@ -293,7 +327,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                         match st.lease_engine.switch_branch(&repo, &branch) {
                             Ok(updated) => Response::LeaseGranted {
                                 lease_id: updated.id,
-                                expires_at_secs: duration_secs.unwrap_or(7200),
+                                expires_at_secs: updated.expires_at_secs.unwrap_or(u64::MAX),
                             },
                             Err(e) => Response::Error { message: e },
                         }
@@ -302,7 +336,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                         let approved = if auto_approve_val {
                             true
                         } else {
-                            request_human_approval(&repo, &branch, &intent)
+                            request_human_approval(&repo, &branch, &intent, &mode_str)
                         };
 
                         if !approved {
@@ -315,7 +349,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                             match st.lease_engine.try_grant_lease(&repo, &branch, &intent) {
                                 Ok(lease) => Response::LeaseGranted {
                                     lease_id: lease.id,
-                                    expires_at_secs: duration_secs.unwrap_or(7200),
+                                    expires_at_secs: lease.expires_at_secs.unwrap_or(u64::MAX),
                                 },
                                 Err(e) => Response::Error { message: e },
                             }
@@ -327,7 +361,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 let approved = if auto_approve_val {
                     true
                 } else {
-                    request_human_approval(&repo, &branch, &intent)
+                    request_human_approval(&repo, &branch, &intent, &mode_str)
                 };
 
                 if !approved {
@@ -339,7 +373,7 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                     match st.lease_engine.try_grant_lease(&repo, &branch, &intent) {
                         Ok(lease) => Response::LeaseGranted {
                             lease_id: lease.id,
-                            expires_at_secs: duration_secs.unwrap_or(7200),
+                            expires_at_secs: lease.expires_at_secs.unwrap_or(u64::MAX),
                         },
                         Err(e) => Response::Error { message: e },
                     }
@@ -395,9 +429,18 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 expires_in_secs,
             }
         }
-        Request::RevokeLease { repo } => {
+        Request::ListLeases => {
+            let st = state.lock().unwrap();
+            let leases = st.lease_engine.list_leases();
+            Response::LeaseList { leases }
+        }
+        Request::RevokeLease { repo, branch: _, all } => {
             let mut st = state.lock().unwrap();
-            st.lease_engine.revoke_lease(&repo);
+            if all {
+                st.lease_engine.revoke_all();
+            } else if !repo.is_empty() {
+                st.lease_engine.revoke_lease(&repo);
+            }
             Response::Success
         }
     };
@@ -405,10 +448,17 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
     let _ = send_response(stream, &response);
 }
 
-fn request_human_approval(repo: &str, branch: &str, intent: &str) -> bool {
+fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) -> bool {
+    let mode_desc = match mode {
+        "identity" => "Worker Identity Mandate (persistent until revoked)",
+        "timed" => "Timed Session Lease (wall-clock TTL)",
+        "process" => "Process-bound Session Lease",
+        _ => "Session Lease",
+    };
+
     let prompt_text = format!(
-        "AI Agent is requesting a Git Commit Signing Lease.\n\nRepository: {}\nBranch: {}\nIntent: {}\n\nApprove autonomous signing for this session?",
-        repo, branch, intent
+        "AI Agent is requesting a Git Commit Signing Lease.\n\nRepository: {}\nBranch: {}\nMode: {}\nIntent: {}\n\nApprove autonomous signing for this mandate?",
+        repo, branch, mode_desc, intent
     );
 
     // 1. If on macOS, attempt desktop dialog via osascript
