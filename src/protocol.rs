@@ -4,6 +4,18 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LeaseInfo {
+    pub lease_id: String,
+    pub repo: String,
+    pub branch: String,
+    pub mode: String,
+    pub granted_at_epoch: u64,
+    pub last_used_epoch: u64,
+    pub commit_count: u64,
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
     Ping,
@@ -24,8 +36,13 @@ pub enum Request {
     GetStatus {
         repo: String,
     },
+    ListLeases,
     RevokeLease {
         repo: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        all: bool,
     },
 }
 
@@ -48,6 +65,9 @@ pub enum Response {
         lease_id: Option<String>,
         branch: Option<String>,
         expires_in_secs: Option<u64>,
+    },
+    LeaseList {
+        leases: Vec<LeaseInfo>,
     },
     Success,
     Error {

@@ -24,8 +24,8 @@ The following invariants MUST be verified by automated tests and MUST NEVER be v
 
 * **[INV-1] Human Isolation**: Any `git commit` initiated by a human (whether via interactive terminal shell or IDE graphical Source Control buttons) MUST bypass agent signing and delegate directly to the standard human signing agent (e.g., 1Password / `/usr/bin/ssh-keygen`), preserving biometric prompts.
 * **[INV-2] Deterministic Interception**: Any `git commit` initiated by an AI agent within an agent session MUST be deterministically intercepted without requiring the LLM to remember flags, special commands, or custom CLI syntax.
-* **[INV-3] Gated Session Lease**: Headless signing MUST NOT occur without a valid, unexpired session lease.
-* **[INV-4] Single-Touch Approval**: If no valid lease exists when an agent initiates a task or commit, the system MUST pause execution and request human biometric/confirmation approval ONCE. Subsequent commits within the lease TTL MUST proceed autonomously.
+* **[INV-3] Gated Mandate / Session Lease**: Headless signing MUST NOT occur without a valid, unexpired worker mandate or session lease.
+* **[INV-4] Single-Touch Approval & Worker Persistence**: If no valid lease exists when an agent initiates a task or commit, the system MUST pause execution and request human biometric/confirmation approval ONCE. Under default `identity` mode, the worker mandate persists across agent process crashes, context compactions, and machine reboots until the task branch is completed or the mandate is explicitly revoked. Subsequent commits proceed autonomously.
 * **[INV-5] Configurable Attribution**: The system MUST support multiple attribution modes (`split`, `trailers`, `alias`) via configuration without altering core signing mechanics.
 * **[INV-6] Cryptographic Validity**: Signatures MUST conform to standard Git SSH signature format (`gpg.format = ssh`), verifiable locally via `ssh-keygen -Y verify` and remotely via GitHub/GitLab "Verified" status.
 * **[INV-7] Fail-Closed Security**: If lease validation fails, daemon is unreachable, or signature generation errors occur, the system MUST fail closed (refusing to sign) rather than silently falling back to signing with unprotected keys.
@@ -117,24 +117,27 @@ The following invariants MUST be verified by automated tests and MUST NEVER be v
 
 ### 4.3. Component C: Local Daemon & Lease Engine (`agent-signd`)
 - **Socket**: `~/.agent-sign/daemon.sock`
-- **Role**: Manages in-memory active lease, rate limits, audit logs, and Touch ID / prompt authorization.
+- **Role**: Manages persistent worker identity mandates, timed leases, rate limits, audit telemetry, and user authorization prompts. Persisted at `~/.agent-sign/leases.json` (0600 permissions, atomic rename updates).
 - **Data Structures**:
   ```yaml
   Lease:
     id: UUID
-    granted_at: Timestamp
-    expires_at: Timestamp
-    repo_root: Path
+    repo: String
     branch: String
-    max_commits: Integer
-    commits_issued: Integer
-    allowed_models: List[String]
+    intent: String
+    mode: "identity" | "timed" | "process"
+    scope: "branch" | "repo"
+    granted_at_secs: EpochTimestamp
+    last_used_at_secs: EpochTimestamp
+    expires_at_secs: Option[EpochTimestamp]  # None = Indefinite / Lifetime
+    commit_count: Integer
   ```
 - **Operations**:
-  - `request_lease(repo, duration, intent)`: If valid lease exists for repo and branch, returns existing lease ID. If not, invokes user authorization once via desktop dialog (macOS/Linux), interactive terminal confirmation, or auto-approval.
-  - `issue_token()`: Returns a single-use cryptographically random token tied to current lease (with 60-second TTL).
-  - `verify_and_sign(token, buffer)`: Verifies token, decrements remaining allowance, signs buffer using Ed25519 sub-key.
-  - `revoke_lease(repo)`: Immediately invalidates the active lease for the repository.
+  - `request_lease(repo, branch, intent, duration)`: If valid mandate exists, returns existing mandate ID. If not, prompts user for authorization once.
+  - `issue_token(repo, branch)`: Validates active mandate/lease and sliding-window rate limit, updates commit telemetry and disk persistence, and returns single-use event token.
+  - `sign_commit(token, buffer)`: Validates token authenticity, signs buffer using Ed25519 sub-key, invalidates token immediately.
+  - `list_leases()`: Returns all active worker mandates with duration, commit counts, and expiration metadata.
+  - `revoke_lease(repo, branch, all)`: Explicitly invalidates mandates and persists changes to disk.
 
 ### 4.4. Component D: Attribution Engine
 Configured via `~/.agent-sign/config.toml` and optional `.agent-sign.toml`:
@@ -153,9 +156,14 @@ email = "developer@example.com"
 github_username = "developer"
 
 [security]
+lease_mode = "identity" # "identity" | "timed" | "process"
+lease_scope = "branch"  # "branch" | "repo"
 default_lease_duration = "2h"
+# max_lease_ceiling = "24h"
+auto_revoke_on_branch_delete = true
 block_branches = ["main", "master", "release/*"]
 max_commits_per_minute = 10
+auto_approve = false
 ```
 
 #### Attribution Mode Behaviors:
