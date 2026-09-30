@@ -1,5 +1,5 @@
-use agent_sign::config::{LeaseMode, LeaseScope};
-use agent_sign::lease::{LeaseEngine, LeasePolicy};
+use lisa::config::{LeaseMode, LeaseScope};
+use lisa::lease::{LeaseEngine, LeasePolicy};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::thread::sleep;

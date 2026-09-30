@@ -1,3 +1,11 @@
+//! `lisad`: the Lisa service (formerly `agent-signd`).
+//!
+//! One per user. It holds the agent signing key and the leases, answers the
+//! wrapper, the signing program, and the CLI over a Unix socket in the state
+//! directory, and asks the person to approve new leases. `agent-signd` can be a
+//! link to this program; the LaunchAgent and systemd unit installed by
+//! agent-sign start it by that name.
+
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal, Write};
@@ -11,16 +19,16 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 
-use agent_sign::config::Config;
-use agent_sign::crypto::AgentKeyPair;
-use agent_sign::lease::{LeaseEngine, LeasePolicy};
-use agent_sign::protocol::{Request, Response, default_socket_path, send_response};
+use lisa::config::Config;
+use lisa::crypto::AgentKeyPair;
+use lisa::lease::{LeaseEngine, LeasePolicy};
+use lisa::protocol::{Request, Response, default_socket_path, send_response};
 
 #[derive(Parser)]
 #[command(
-    name = "agent-signd",
+    name = "lisad",
     version = "0.1.0",
-    about = "Agent-Sign Daemon & Credential Manager"
+    about = "Lisa service: holds the agent signing key and leases (formerly agent-signd)"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -75,15 +83,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-fn get_agent_sign_dir() -> PathBuf {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".agent-sign")
+/// The state directory: `~/.lisa`, or `~/.agent-sign` if it has not been
+/// migrated (see `lisa::paths::state_dir_in`).
+fn get_state_dir() -> PathBuf {
+    lisa::paths::state_dir()
 }
 
 fn run_setup() -> Result<(), Box<dyn std::error::Error>> {
-    let base_dir = get_agent_sign_dir();
+    let base_dir = get_state_dir();
     let keys_dir = base_dir.join("keys");
     fs::create_dir_all(&keys_dir)?;
 
@@ -109,7 +116,7 @@ fn run_setup() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     println!("\n========================================================");
-    println!(" Agent-Sign Setup Complete");
+    println!(" Lisa Setup Complete");
     println!("========================================================");
     println!("Private Key: {}", priv_key_path.display());
     println!("Public Key:  {}", pub_key_path.display());
@@ -134,7 +141,7 @@ fn run_status(custom_socket: Option<&Path>) -> Result<(), Box<dyn std::error::Er
         return Ok(());
     }
 
-    match agent_sign::protocol::send_request(&socket_path, &Request::Ping)? {
+    match lisa::protocol::send_request(&socket_path, &Request::Ping)? {
         Response::Pong => println!(
             "Daemon is active and healthy (socket: {})",
             socket_path.display()
@@ -143,7 +150,7 @@ fn run_status(custom_socket: Option<&Path>) -> Result<(), Box<dyn std::error::Er
     }
 
     if let Ok(Response::LeaseList { leases }) =
-        agent_sign::protocol::send_request(&socket_path, &Request::ListLeases)
+        lisa::protocol::send_request(&socket_path, &Request::ListLeases)
     {
         if leases.is_empty() {
             println!("Active Leases: None");
@@ -171,7 +178,7 @@ fn run_daemon(
     allow_main: bool,
     auto_approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let base_dir = get_agent_sign_dir();
+    let base_dir = get_state_dir();
     let keys_dir = base_dir.join("keys");
     fs::create_dir_all(&keys_dir)?;
 
@@ -239,7 +246,7 @@ fn run_daemon(
     let listener = UnixListener::bind(&socket_path)?;
     fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
-    println!("agent-signd running on {}", socket_path.display());
+    println!("lisad running on {}", socket_path.display());
 
     for stream in listener.incoming() {
         match stream {
@@ -300,8 +307,8 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 let auto = st.auto_approve;
                 let mode = format!("{:?}", st.lease_engine.policy.mode).to_lowercase();
                 if let Some(lease) = st.lease_engine.get_active_lease(&repo) {
-                    let branch_matches = lease.scope == agent_sign::config::LeaseScope::Repo
-                        || lease.branch == branch;
+                    let branch_matches =
+                        lease.scope == lisa::config::LeaseScope::Repo || lease.branch == branch;
                     (
                         true,
                         branch_matches,
@@ -470,7 +477,7 @@ fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) ->
     #[cfg(target_os = "macos")]
     {
         let script = format!(
-            "display dialog \"{}\" with title \"Agent-Sign Security Lease\" buttons {{\"Deny\", \"Approve\"}} default button \"Approve\" with icon caution",
+            "display dialog \"{}\" with title \"Lisa Security Lease\" buttons {{\"Deny\", \"Approve\"}} default button \"Approve\" with icon caution",
             prompt_text.replace('"', "\\\"")
         );
 
@@ -492,7 +499,7 @@ fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) ->
             if let Ok(output) = Command::new("zenity")
                 .args([
                     "--question",
-                    "--title=Agent-Sign Security Lease",
+                    "--title=Lisa Security Lease",
                     &format!("--text={}", prompt_text),
                 ])
                 .output()
@@ -501,12 +508,7 @@ fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) ->
                     return true;
                 }
             } else if let Ok(output) = Command::new("kdialog")
-                .args([
-                    "--title",
-                    "Agent-Sign Security Lease",
-                    "--yesno",
-                    &prompt_text,
-                ])
+                .args(["--title", "Lisa Security Lease", "--yesno", &prompt_text])
                 .output()
             {
                 return output.status.success();
@@ -517,7 +519,7 @@ fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) ->
     // 3. Fallback to interactive terminal prompt if stdin is a TTY
     if std::io::stdin().is_terminal() {
         eprintln!("\n========================================================");
-        eprintln!(" 🔏 Agent-Sign Security Lease Request");
+        eprintln!(" 🔏 Lisa Security Lease Request");
         eprintln!("========================================================");
         eprintln!("Repository: {}", repo);
         eprintln!("Branch:     {}", branch);
@@ -533,9 +535,9 @@ fn request_human_approval(repo: &str, branch: &str, intent: &str, mode: &str) ->
         }
     }
 
-    eprintln!("[agent-signd] No interactive approval backend available; signing lease denied.");
+    eprintln!("[lisad] No interactive approval backend available; signing lease denied.");
     eprintln!(
-        "[agent-signd] Hint: In headless environments, containers, or CI, run with --auto-approve or AGENT_SIGN_AUTO_APPROVE=1"
+        "[lisad] Hint: In headless environments, containers, or CI, run with --auto-approve or LISA_AUTO_APPROVE=1 (AGENT_SIGN_AUTO_APPROVE=1 also works)"
     );
     false
 }

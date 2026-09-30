@@ -1,23 +1,32 @@
 [package]
-name = "agent-sign"
+name = "lisa"
 version = "0.1.0"
 edition = "2024"
+description = "Signed, attributed git commits for AI agents (formerly agent-sign)"
 
 [lib]
-name = "agent_sign"
+name = "lisa"
 path = "src/lib.rs"
 
+# The command line; also accepts git's signing arguments, as agent-sign did.
 [[bin]]
-name = "agent-sign"
-path = "src/bin/agent_sign.rs"
+name = "lisa"
+path = "src/bin/lisa.rs"
 
+# The service (formerly agent-signd).
 [[bin]]
-name = "agent-git"
-path = "src/bin/agent_git.rs"
+name = "lisad"
+path = "src/bin/lisad.rs"
 
+# The signing program git calls as gpg.ssh.program.
 [[bin]]
-name = "agent-signd"
-path = "src/bin/agent_signd.rs"
+name = "lisa-ssh-sign"
+path = "src/bin/lisa_ssh_sign.rs"
+
+# The git wrapper, installed as `git` (formerly agent-git).
+[[bin]]
+name = "lisa-git"
+path = "src/bin/lisa_git.rs"
 
 [dependencies]
 clap = { version = "4.5", features = ["derive", "env"] }

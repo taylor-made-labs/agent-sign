@@ -1,12 +1,17 @@
+//! `lisa`: the command line for Lisa (formerly `agent-sign`).
+//!
+//! `lisa leases`, `status`, `revoke`, `doctor`, `--version`, `--help`. Any other
+//! arguments are treated as git calling it as `gpg.ssh.program`, exactly as
+//! `agent-sign` did, so `agent-sign` can be a link to this program. New setups
+//! point git at `lisa-ssh-sign` instead.
+
 use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
-use agent_sign::config::Config;
-use agent_sign::multiplexer::{Multiplexer, SigningAction};
-use agent_sign::protocol::{Request, Response, default_socket_path, send_request};
-use base64::Engine;
+use lisa::config::Config;
+use lisa::protocol::{Request, Response, client_socket_path, send_request};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
@@ -27,7 +32,7 @@ fn main() -> ExitCode {
             return run_revoke(&args[2..]);
         }
         if first_arg == "--version" || first_arg == "-v" || first_arg == "-V" {
-            println!("agent-sign {}", env!("CARGO_PKG_VERSION"));
+            println!("lisa {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         if first_arg == "--help" || first_arg == "-h" {
@@ -36,156 +41,36 @@ fn main() -> ExitCode {
         }
     }
 
-    let config = Config::load(None);
-    let fallback_prog = config.ssh.fallback_program.clone();
-    let multiplexer = Multiplexer::new(config);
-
-    let token_var = env::var("AGENT_EVENT_TOKEN").ok();
-    let action = multiplexer.determine_action(token_var.as_deref());
-
-    match action {
-        SigningAction::DelegateToSystemSshKeygen => {
-            // Forward directly to configured fallback program (e.g. 1Password op-ssh-sign or ssh-keygen)
-            delegate_to_system_ssh_keygen(&args[1..], &fallback_prog)
-        }
-        SigningAction::SignWithAgentKey(token) => {
-            // Validate token format fails closed
-            if let Err(e) = multiplexer.validate_event_token(Some(&token)) {
-                eprintln!("[agent-sign] Event token validation failed: {}", e);
-                return ExitCode::from(1);
-            }
-            sign_with_agent_daemon(&args[1..], &token)
-        }
-    }
-}
-
-fn delegate_to_system_ssh_keygen(args: &[String], fallback_program: &str) -> ExitCode {
-    let status = Command::new(fallback_program).args(args).status();
-
-    match status {
-        Ok(s) => ExitCode::from(s.code().unwrap_or(1) as u8),
-        Err(e) => {
-            eprintln!(
-                "[agent-sign] Failed to execute fallback signing program '{}': {}",
-                fallback_program, e
-            );
-            ExitCode::from(1)
-        }
-    }
-}
-
-fn sign_with_agent_daemon(args: &[String], token: &str) -> ExitCode {
-    // Expected arguments from git:
-    // -Y sign -n git -f <key_path> <file_to_sign>
-    let mut file_to_sign: Option<PathBuf> = None;
-    let mut idx = 0;
-
-    while idx < args.len() {
-        let arg = &args[idx];
-        if arg == "-Y" || arg == "-n" || arg == "-f" {
-            idx += 2;
-            continue;
-        }
-        if !arg.starts_with('-') {
-            file_to_sign = Some(PathBuf::from(arg));
-            break;
-        }
-        idx += 1;
-    }
-
-    let file_path = match file_to_sign {
-        Some(p) => p,
-        None => {
-            eprintln!(
-                "[agent-sign] Error: No file to sign provided in git arguments: {:?}",
-                args
-            );
-            return ExitCode::from(1);
-        }
-    };
-
-    let buffer = match fs::read(&file_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!(
-                "[agent-sign] Error reading buffer file {}: {}",
-                file_path.display(),
-                e
-            );
-            return ExitCode::from(1);
-        }
-    };
-
-    let buffer_b64 = base64::engine::general_purpose::STANDARD.encode(&buffer);
-    let socket_path = env::var("AGENT_SIGN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_socket_path());
-
-    let req = Request::SignCommit {
-        token: token.to_string(),
-        buffer_b64,
-    };
-
-    let resp = match send_request(&socket_path, &req) {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!(
-                "[agent-sign] Failed to communicate with daemon at {}: {}",
-                socket_path.display(),
-                e
-            );
-            eprintln!("[agent-sign] Ensure `agent-signd` is running.");
-            return ExitCode::from(1);
-        }
-    };
-
-    match resp {
-        Response::Signed { signature_pem } => {
-            // OpenSSH ssh-keygen creates <file>.sig
-            let sig_file_path = PathBuf::from(format!("{}.sig", file_path.display()));
-            if let Err(e) = fs::write(&sig_file_path, signature_pem) {
-                eprintln!(
-                    "[agent-sign] Failed to write signature to {}: {}",
-                    sig_file_path.display(),
-                    e
-                );
-                return ExitCode::from(1);
-            }
-            ExitCode::SUCCESS
-        }
-        Response::Error { message } => {
-            eprintln!("[agent-sign] Signing rejected by daemon: {}", message);
-            ExitCode::from(1)
-        }
-        other => {
-            eprintln!("[agent-sign] Unexpected daemon response: {:?}", other);
-            ExitCode::from(1)
-        }
-    }
+    // Anything else is git calling us as its signing program, as `agent-sign`
+    // was. `lisa-ssh-sign` runs the same code.
+    lisa::ssh_sign::run(&args[1..])
 }
 
 fn print_help() {
-    println!("Agent-Sign: Deterministic Git Commit Signing & Identity Multiplexer for AI Agents");
+    println!("Lisa: git commit signing and leases for AI agents (formerly agent-sign)");
     println!();
     println!("USAGE:");
-    println!("  agent-sign <git-ssh-args...>       (Used internally by Git as gpg.ssh.program)");
+    println!("  lisa-ssh-sign <git-ssh-args...>    (Used internally by Git as gpg.ssh.program)");
     println!(
-        "  agent-sign leases                  (List active worker identity mandates / leases)"
+        "  lisa <git-ssh-args...>             (Same as lisa-ssh-sign; how agent-sign was used)"
     );
-    println!("  agent-sign status                  (Check daemon health and list active leases)");
     println!(
-        "  agent-sign revoke <repo>           (Revoke active lease for a specific repository)"
+        "  lisa leases                        (List active worker identity mandates / leases)"
     );
-    println!("  agent-sign revoke --all            (Revoke all active agent leases)");
-    println!("  agent-sign doctor                  (Run full system diagnostics and check health)");
-    println!("  agent-sign --version               (Show version)");
-    println!("  agent-sign --help                  (Show this message)");
+    println!("  lisa status                        (Check service health and list active leases)");
+    println!(
+        "  lisa revoke <repo>                 (Revoke active lease for a specific repository)"
+    );
+    println!("  lisa revoke --all                  (Revoke all active agent leases)");
+    println!("  lisa doctor                        (Run full system diagnostics and check health)");
+    println!("  lisa --version                     (Show version)");
+    println!("  lisa --help                        (Show this message)");
+    println!();
+    println!("The old names agent-sign, agent-signd, and agent-git still work.");
 }
 
 fn run_leases() -> ExitCode {
-    let socket_path = env::var("AGENT_SIGN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_socket_path());
+    let socket_path = client_socket_path();
 
     match send_request(&socket_path, &Request::ListLeases) {
         Ok(Response::LeaseList { leases }) => {
@@ -231,29 +116,27 @@ fn run_leases() -> ExitCode {
             ExitCode::SUCCESS
         }
         Ok(Response::Error { message }) => {
-            eprintln!("[agent-sign] Daemon error: {}", message);
+            eprintln!("[lisa] Daemon error: {}", message);
             ExitCode::from(1)
         }
         Ok(other) => {
-            eprintln!("[agent-sign] Unexpected daemon response: {:?}", other);
+            eprintln!("[lisa] Unexpected daemon response: {:?}", other);
             ExitCode::from(1)
         }
         Err(e) => {
             eprintln!(
-                "[agent-sign] Failed to communicate with daemon at {}: {}",
+                "[lisa] Failed to communicate with daemon at {}: {}",
                 socket_path.display(),
                 e
             );
-            eprintln!("[agent-sign] Ensure `agent-signd` is running.");
+            eprintln!("[lisa] Ensure `lisad` (formerly `agent-signd`) is running.");
             ExitCode::from(1)
         }
     }
 }
 
 fn run_status() -> ExitCode {
-    let socket_path = env::var("AGENT_SIGN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_socket_path());
+    let socket_path = client_socket_path();
 
     match send_request(&socket_path, &Request::Ping) {
         Ok(Response::Pong) | Ok(Response::Success) => {
@@ -282,9 +165,7 @@ fn run_status() -> ExitCode {
 }
 
 fn run_revoke(args: &[String]) -> ExitCode {
-    let socket_path = env::var("AGENT_SIGN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_socket_path());
+    let socket_path = client_socket_path();
 
     let mut all = false;
     let mut repo = String::new();
@@ -311,8 +192,8 @@ fn run_revoke(args: &[String]) -> ExitCode {
     }
 
     if !all && repo.is_empty() {
-        eprintln!("Usage: agent-sign revoke <repo> [--branch <branch>]");
-        eprintln!("       agent-sign revoke --all");
+        eprintln!("Usage: lisa revoke <repo> [--branch <branch>]");
+        eprintln!("       lisa revoke --all");
         return ExitCode::from(1);
     }
 
@@ -335,16 +216,16 @@ fn run_revoke(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
         Ok(other) => {
-            eprintln!("[agent-sign] Unexpected daemon response: {:?}", other);
+            eprintln!("[lisa] Unexpected daemon response: {:?}", other);
             ExitCode::from(1)
         }
         Err(e) => {
             eprintln!(
-                "[agent-sign] Failed to communicate with daemon at {}: {}",
+                "[lisa] Failed to communicate with daemon at {}: {}",
                 socket_path.display(),
                 e
             );
-            eprintln!("[agent-sign] Ensure `agent-signd` is running.");
+            eprintln!("[lisa] Ensure `lisad` (formerly `agent-signd`) is running.");
             ExitCode::from(1)
         }
     }
@@ -385,7 +266,7 @@ fn truncate_str(s: &str, max_len: usize) -> String {
 
 fn run_doctor() -> ExitCode {
     println!("\x1b[1m══════════════════════════════════════════════════\x1b[0m");
-    println!("\x1b[1m         Agent-Sign Diagnostic Health Check        \x1b[0m");
+    println!("\x1b[1m            Lisa Diagnostic Health Check          \x1b[0m");
     println!("\x1b[1m══════════════════════════════════════════════════\x1b[0m\n");
 
     let mut passes = 0;
@@ -431,7 +312,10 @@ fn run_doctor() -> ExitCode {
             "  \x1b[31m✗\x1b[0m Human fallback signer not found: {}",
             fallback
         );
-        println!("    Hint: Check `fallback_program` in ~/.agent-sign/config.toml");
+        println!(
+            "    Hint: Check `fallback_program` in {}",
+            lisa::paths::state_dir().join("config.toml").display()
+        );
         failures += 1;
     }
 
@@ -448,7 +332,7 @@ fn run_doctor() -> ExitCode {
             "  \x1b[31m✗\x1b[0m Agent keypair missing at {}",
             config.ssh.agent_key_path.display()
         );
-        println!("    Hint: Run `~/.agent-sign/bin/agent-signd setup` to generate keys");
+        println!("    Hint: Run `lisad setup` to generate keys");
         failures += 1;
     }
 
@@ -482,9 +366,7 @@ fn run_doctor() -> ExitCode {
     }
 
     // 5. Check Daemon Connection
-    let socket_path = env::var("AGENT_SIGN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| default_socket_path());
+    let socket_path = client_socket_path();
 
     let ping_req = Request::Ping;
     match send_request(&socket_path, &ping_req) {
@@ -504,7 +386,7 @@ fn run_doctor() -> ExitCode {
         }
         Err(e) => {
             println!("  \x1b[31m✗\x1b[0m Daemon connection failed: {}", e);
-            println!("    Hint: Start daemon with `~/.agent-sign/bin/agent-signd`");
+            println!("    Hint: Start the service with `lisad`");
             failures += 1;
         }
     }
@@ -541,10 +423,7 @@ fn run_doctor() -> ExitCode {
     }
 
     // 7. Check Directory Permissions & Lease Persistence Storage
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let agent_dir = home.join(".agent-sign");
+    let agent_dir = lisa::paths::state_dir();
     if agent_dir.exists() {
         #[cfg(unix)]
         {
@@ -553,7 +432,8 @@ fn run_doctor() -> ExitCode {
                 let mode = metadata.permissions().mode() & 0o777;
                 if mode & 0o077 != 0 {
                     println!(
-                        "  \x1b[33m⚠\x1b[0m ~/.agent-sign permissions are {:04o} (recommended 0700)",
+                        "  \x1b[33m⚠\x1b[0m {} permissions are {:04o} (recommended 0700)",
+                        agent_dir.display(),
                         mode
                     );
                     warnings += 1;
@@ -624,7 +504,7 @@ fn run_doctor() -> ExitCode {
         ExitCode::SUCCESS
     } else if failures == 0 {
         println!(
-            "\x1b[1;33m{} passed, {} warning(s). Agent-sign is usable.\x1b[0m\n",
+            "\x1b[1;33m{} passed, {} warning(s). Lisa is usable.\x1b[0m\n",
             passes, warnings
         );
         ExitCode::SUCCESS

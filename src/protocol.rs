@@ -1,3 +1,6 @@
+//! The newline-delimited JSON protocol between Lisa's programs and its service,
+//! unchanged from agent-sign so old and new programs can talk to each other.
+
 use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
@@ -75,11 +78,21 @@ pub enum Response {
     },
 }
 
+/// The service's socket when none is given: `daemon.sock` in the state
+/// directory (`~/.lisa`, or `~/.agent-sign` before migration). After migration
+/// `~/.agent-sign` is a link to `~/.lisa`, so older clients using the old path
+/// reach the same socket.
 pub fn default_socket_path() -> PathBuf {
-    let home = std::env::var_os("HOME")
+    crate::paths::state_dir().join("daemon.sock")
+}
+
+/// The socket a client (CLI, git wrapper, signing program) connects to:
+/// `LISA_SOCKET`, else `AGENT_SIGN_SOCKET`, else [`default_socket_path`].
+/// The service itself ignores these variables and uses `--socket` or the default.
+pub fn client_socket_path() -> PathBuf {
+    crate::paths::env_var("SOCKET")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    home.join(".agent-sign/daemon.sock")
+        .unwrap_or_else(default_socket_path)
 }
 
 pub fn send_request(

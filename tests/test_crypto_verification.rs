@@ -1,4 +1,4 @@
-use agent_sign::crypto::AgentKeyPair;
+use lisa::crypto::AgentKeyPair;
 use std::fs;
 use std::process::Command;
 use tempfile::tempdir;
