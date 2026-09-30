@@ -1,0 +1,18 @@
+# systemd user unit for lisad under Lisa's own names. Not installed by
+# scripts/install.sh yet, which keeps agent-sign's agent-signd.service (it
+# still works: ~/.agent-sign/bin/agent-signd is a link to lisad).
+# docs/MIGRATION.md, phase 2, switches to this one.
+[Unit]
+Description=Lisa service: agent signing key and leases (formerly agent-signd)
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=%h/.lisa/bin/lisad
+Restart=always
+RestartSec=2
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

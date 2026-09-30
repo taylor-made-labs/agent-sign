@@ -17,13 +17,16 @@ SANDBOX_DIR=$(mktemp -d -t agent-sign-sandbox-XXXXXX)
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
-# Prefer installed release or target/release, fallback to debug
-if [ -x "$HOME/.agent-sign/bin/agent-git" ]; then
-    BIN_DIR="$HOME/.agent-sign/bin"
-elif [ -x "$REPO_ROOT/target/release/agent-git" ]; then
-    BIN_DIR="$REPO_ROOT/target/release"
+# Prefer the installed wrapper (lisa-git, or agent-git on an older install),
+# then target/release, then target/debug.
+if [ -x "$HOME/.agent-sign/bin/lisa-git" ]; then
+    WRAPPER="$HOME/.agent-sign/bin/lisa-git"
+elif [ -x "$HOME/.agent-sign/bin/agent-git" ]; then
+    WRAPPER="$HOME/.agent-sign/bin/agent-git"
+elif [ -x "$REPO_ROOT/target/release/lisa-git" ]; then
+    WRAPPER="$REPO_ROOT/target/release/lisa-git"
 else
-    BIN_DIR="$REPO_ROOT/target/debug"
+    WRAPPER="$REPO_ROOT/target/debug/lisa-git"
 fi
 
 cleanup() {
@@ -55,7 +58,7 @@ echo "function add(a, b) { return a + b; }" > math.js
 git add math.js
 
 # Run commit via agent-git with auto-approve enabled for seamless demo
-AGENT_SIGN_FORCE=1 AGENT_SIGN_AUTO_APPROVE=1 "$BIN_DIR/agent-git" commit -m "feat: add math helper"
+AGENT_SIGN_FORCE=1 AGENT_SIGN_AUTO_APPROVE=1 "$WRAPPER" commit -m "feat: add math helper"
 
 echo -e "\n${GREEN}✓ First agent commit signed!${NC}"
 echo -e "  Signature verification:"
@@ -66,7 +69,7 @@ echo "module.exports = { add };" >> math.js
 git add math.js
 
 START_TIME=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
-AGENT_SIGN_FORCE=1 "$BIN_DIR/agent-git" commit -m "feat: export add function"
+AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "feat: export add function"
 END_TIME=$(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
 
 ELAPSED_MS=$(( (END_TIME - START_TIME) / 1000000 ))
@@ -78,7 +81,7 @@ echo "name: CI" > .github/workflows/deploy.yml
 git add .github/workflows/deploy.yml
 
 set +e
-GUARD_OUTPUT=$(AGENT_SIGN_FORCE=1 "$BIN_DIR/agent-git" commit -m "ci: touch workflow" 2>&1)
+GUARD_OUTPUT=$(AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "ci: touch workflow" 2>&1)
 set -e
 
 if echo "$GUARD_OUTPUT" | grep -q "Security Policy Violation"; then

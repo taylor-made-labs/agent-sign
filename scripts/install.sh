@@ -2,9 +2,18 @@
 set -euo pipefail
 
 # =============================================================================
-# Agent-Sign Installer
-# Builds, installs, configures, and verifies the complete agent-sign toolchain.
+# Lisa (formerly Agent-Sign) Installer
+# Builds, installs, configures, and verifies the complete toolchain.
 # Supports macOS (launchd) and Linux (systemd --user).
+#
+# Programs: lisad (service), lisa (CLI), lisa-ssh-sign (git's signing program),
+# lisa-git (the wrapper, installed as `git`). The old names agent-signd,
+# agent-sign, and agent-git are installed as links to them.
+#
+# This installer still uses the agent-sign layout (~/.agent-sign/bin on PATH,
+# the com.agentsign.agent-signd LaunchAgent). lisad moves ~/.agent-sign to
+# ~/.lisa on its first start and leaves ~/.agent-sign as a link, so those
+# paths keep working. See docs/MIGRATION.md.
 # =============================================================================
 
 INSTALL_DIR="$HOME/.agent-sign/bin"
@@ -35,6 +44,13 @@ echo ""
 # ─── Step 0: Prerequisites & Binary Resolution ──────────────────────────────
 step "Resolving binaries"
 
+# A machine that already has ~/.lisa (migrated, or set up by lisad alone) gets
+# the ~/.agent-sign link the migration would have left, rather than a second
+# state directory that lisad would refuse to choose between.
+if [ -d "$HOME/.lisa" ] && [ ! -e "$HOME/.agent-sign" ] && [ ! -L "$HOME/.agent-sign" ]; then
+    ln -s "$HOME/.lisa" "$HOME/.agent-sign"
+fi
+
 mkdir -p "$INSTALL_DIR"
 mkdir -p "$KEYS_DIR"
 chmod 700 "$CONFIG_DIR"
@@ -44,13 +60,29 @@ VERSION="v0.1.0"
 REPO="taylor-made-labs/agent-sign"
 INSTALLED_FROM_RELEASE=false
 
+# Installs the built programs into $INSTALL_DIR: the Lisa names as files,
+# `git` as a copy of the wrapper, and agent-sign's old names as links so the
+# existing LaunchAgent, PATH, and git config keep working. Each file is copied
+# to a temporary name and renamed into place, so a running binary is never
+# overwritten in place.
+install_binaries() {
+    local src="$1"
+    local name
+    for name in lisad lisa lisa-ssh-sign lisa-git; do
+        cp "$src/$name" "$INSTALL_DIR/.$name.new"
+        mv -f "$INSTALL_DIR/.$name.new" "$INSTALL_DIR/$name"
+    done
+    cp "$src/lisa-git" "$INSTALL_DIR/.git.new"
+    mv -f "$INSTALL_DIR/.git.new" "$INSTALL_DIR/git"
+    ln -s lisad    "$INSTALL_DIR/.agent-signd.new" && mv -f "$INSTALL_DIR/.agent-signd.new" "$INSTALL_DIR/agent-signd"
+    ln -s lisa     "$INSTALL_DIR/.agent-sign.new"  && mv -f "$INSTALL_DIR/.agent-sign.new"  "$INSTALL_DIR/agent-sign"
+    ln -s lisa-git "$INSTALL_DIR/.agent-git.new"   && mv -f "$INSTALL_DIR/.agent-git.new"   "$INSTALL_DIR/agent-git"
+}
+
 # Check if we are running in the source repo with target/release already built
-if [ -f "target/release/agent-signd" ] && [ -f "target/release/agent-sign" ] && [ -f "target/release/agent-git" ]; then
+if [ -f "target/release/lisad" ] && [ -f "target/release/lisa" ] && [ -f "target/release/lisa-ssh-sign" ] && [ -f "target/release/lisa-git" ]; then
     info "Using existing local release binaries from target/release/"
-    cp target/release/agent-signd "$INSTALL_DIR/agent-signd"
-    cp target/release/agent-sign  "$INSTALL_DIR/agent-sign"
-    cp target/release/agent-git   "$INSTALL_DIR/agent-git"
-    cp target/release/agent-git   "$INSTALL_DIR/git"
+    install_binaries target/release
     INSTALLED_FROM_RELEASE=true
 fi
 
@@ -104,16 +136,14 @@ if [ "$INSTALLED_FROM_RELEASE" = false ]; then
     fi
     info "Building from source with Cargo..."
     cargo build --release --quiet 2>&1 | tail -5
-    cp target/release/agent-signd "$INSTALL_DIR/agent-signd"
-    cp target/release/agent-sign  "$INSTALL_DIR/agent-sign"
-    cp target/release/agent-git   "$INSTALL_DIR/agent-git"
-    cp target/release/agent-git   "$INSTALL_DIR/git"
+    install_binaries target/release
     ok "Build and installation from source complete"
 fi
 
-chmod +x "$INSTALL_DIR/agent-signd"
-chmod +x "$INSTALL_DIR/agent-sign"
-chmod +x "$INSTALL_DIR/agent-git"
+chmod +x "$INSTALL_DIR/lisad"
+chmod +x "$INSTALL_DIR/lisa"
+chmod +x "$INSTALL_DIR/lisa-ssh-sign"
+chmod +x "$INSTALL_DIR/lisa-git"
 chmod +x "$INSTALL_DIR/git"
 
 ok "Binaries ready in $INSTALL_DIR"
@@ -121,7 +151,8 @@ ok "Binaries ready in $INSTALL_DIR"
 # ─── Step 3: Generate agent keypair ─────────────────────────────────────────
 step "Agent signing keypair"
 
-"$INSTALL_DIR/agent-signd" setup 2>&1 | grep -v "^=\|^$" || true
+# lisad also moves ~/.agent-sign to ~/.lisa here (leaving a link) on first run.
+"$INSTALL_DIR/lisad" setup 2>&1 | grep -v "^=\|^$" || true
 
 if [ -f "$PUB_KEY_FILE" ]; then
     AGENT_PUB_KEY=$(cat "$PUB_KEY_FILE")
@@ -440,16 +471,18 @@ verify() {
     fi
 }
 
-verify "agent-signd binary exists"  "[ -x '$INSTALL_DIR/agent-signd' ]"
-verify "agent-sign binary exists"   "[ -x '$INSTALL_DIR/agent-sign' ]"
-verify "agent-git binary exists"    "[ -x '$INSTALL_DIR/agent-git' ]"
+verify "lisad binary exists"        "[ -x '$INSTALL_DIR/lisad' ]"
+verify "lisa binary exists"         "[ -x '$INSTALL_DIR/lisa' ]"
+verify "lisa-ssh-sign binary exists" "[ -x '$INSTALL_DIR/lisa-ssh-sign' ]"
+verify "lisa-git binary exists"     "[ -x '$INSTALL_DIR/lisa-git' ]"
 verify "git shim exists"            "[ -x '$INSTALL_DIR/git' ]"
+verify "old names still work"       "[ -x '$INSTALL_DIR/agent-signd' ] && [ -x '$INSTALL_DIR/agent-sign' ] && [ -x '$INSTALL_DIR/agent-git' ]"
 verify "Private key exists"         "[ -f '$KEYS_DIR/agent_ed25519' ]"
 verify "Public key exists"          "[ -f '$PUB_KEY_FILE' ]"
 verify "Config file exists"         "[ -f '$CONFIG_FILE' ]"
 verify "Key permissions (0600)"     "[ \"\$(stat -f '%Lp' '$KEYS_DIR/agent_ed25519' 2>/dev/null || stat -c '%a' '$KEYS_DIR/agent_ed25519' 2>/dev/null)\" = '600' ]"
 verify "Daemon socket exists"       "[ -S '$CONFIG_DIR/daemon.sock' ]"
-verify "Daemon responds to ping"    "'$INSTALL_DIR/agent-signd' status 2>&1 | grep -q 'active'"
+verify "Daemon responds to ping"    "'$INSTALL_DIR/lisad' status 2>&1 | grep -q 'active'"
 verify "Shell PATH configured"      "grep -q '# >>> agent-sign >>>' ~/.zshrc 2>/dev/null || grep -q '# >>> agent-sign >>>' ~/.bashrc 2>/dev/null || grep -q '# >>> agent-sign >>>' ~/.zprofile 2>/dev/null"
 
 echo ""
@@ -535,7 +568,7 @@ echo -e "   To activate in your current terminal session:"
 echo -e "     ${GREEN}source ~/.zshrc${NC}  (or open a new terminal window)"
 echo ""
 echo -e "${BOLD}2. Verify daemon status anytime:${NC}"
-echo -e "     ${GREEN}$INSTALL_DIR/agent-signd status${NC}"
+echo -e "     ${GREEN}$INSTALL_DIR/lisad status${NC}"
 echo ""
 echo -e "   Your human commits (terminal, IDE buttons) continue to use"
 echo -e "   your personal signing key ($DETECTED_SOURCE) as normal."

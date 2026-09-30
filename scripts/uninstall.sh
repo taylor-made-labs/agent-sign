@@ -41,11 +41,20 @@ if pgrep -f "agent-signd" &>/dev/null; then
     pkill -f "agent-signd" 2>/dev/null && ok "Running daemon processes killed" || true
     sleep 1
 fi
+if pgrep -f "/lisad( |$)" &>/dev/null; then
+    pkill -f "/lisad( |$)" 2>/dev/null && ok "Running lisad processes killed" || true
+    sleep 1
+fi
 
 # ─── Step 2: Remove agent key from allowed_signers ──────────────────────────
 info "Cleaning up allowed_signers..."
 
-PUB_KEY_FILE="$HOME/.agent-sign/keys/agent_ed25519.pub"
+# ~/.lisa after lisad has migrated; ~/.agent-sign is then a link to it.
+if [ -d "$HOME/.lisa" ]; then
+    PUB_KEY_FILE="$HOME/.lisa/keys/agent_ed25519.pub"
+else
+    PUB_KEY_FILE="$HOME/.agent-sign/keys/agent_ed25519.pub"
+fi
 ALLOWED_SIGNERS_FILE=$(git config --global gpg.ssh.allowedSignersFile 2>/dev/null || echo "")
 ALLOWED_SIGNERS_FILE="${ALLOWED_SIGNERS_FILE/#\~/$HOME}"
 
@@ -122,11 +131,19 @@ fi
 # ─── Step 6: Remove installed directory ─────────────────────────────────────
 info "Removing ~/.agent-sign directory..."
 
-if [ -d "$HOME/.agent-sign" ]; then
+if [ -L "$HOME/.agent-sign" ]; then
+    rm -f "$HOME/.agent-sign"
+    ok "Removed the $HOME/.agent-sign link"
+elif [ -d "$HOME/.agent-sign" ]; then
     rm -rf "$HOME/.agent-sign"
     ok "Removed $HOME/.agent-sign (binaries, keys, config, socket)"
 else
     ok "~/.agent-sign does not exist (already clean)"
+fi
+
+if [ -d "$HOME/.lisa" ]; then
+    rm -rf "$HOME/.lisa"
+    ok "Removed $HOME/.lisa (binaries, keys, config, socket)"
 fi
 
 # ─── Step 7: Summary ────────────────────────────────────────────────────────
@@ -135,7 +152,7 @@ echo -e "${GREEN}${BOLD}Uninstall complete.${NC}"
 echo ""
 echo "What was removed:"
 echo "  • Daemon process and service (launchd/systemd)"
-echo "  • ~/.agent-sign/ (binaries, keypair, config, socket)"
+echo "  • ~/.lisa/ and ~/.agent-sign/ (binaries, keypair, config, socket)"
 echo "  • Agent key entry from allowed_signers"
 echo "  • Shell PATH entries from shell profiles"
 echo "  • IDE terminal environment settings (Cursor / VS Code / Windsurf)"
