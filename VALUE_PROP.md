@@ -19,8 +19,8 @@ We promise that developers can enable strict, cryptographic commit verification 
 ### Workflow 1: 1Password & Biometric Touch ID Users
 * **The Reality Today**: Every time an autonomous agent creates an incremental commit, a macOS modal or 1Password window demands a fingerprint, halting execution and destroying developer focus.
 * **Our Commitment**:
-  * **One-Touch Session Leasing**: Prompt for Touch ID **once** at the start of a session/task, granting a cryptographically bound lease (e.g., 2 hours).
-  * **Headless Subsequent Commits**: All subsequent commits during the lease sign silently in milliseconds.
+  * **One-Touch Worker Identity Mandate**: Prompt for Touch ID **once** at the start of a task/session, granting a persistent identity mandate that survives agent crashes, context compactions, and machine reboots until the task is complete or explicitly revoked.
+  * **Headless Subsequent Commits**: All subsequent commits during the mandate sign silently in milliseconds.
   * **100% Human Isolation**: Any commit initiated directly by the human (via terminal shell or IDE GUI button) bypasses the agent lease and routes to 1Password with Touch ID as normal.
 
 ### Workflow 2: YubiKey & Physical Hardware Security Token Users
@@ -55,7 +55,7 @@ To claim that `Agent-Sign` delivers on its value proposition, the system must co
 | Benchmark | Target Metric | How It Is Verified |
 | :--- | :--- | :--- |
 | **Signing Latency** | < 10 milliseconds overhead per commit | End-to-end benchmark test comparing raw `git commit` to `agent-sign commit`. |
-| **Prompt Frequency** | Exactly 1 prompt per lease duration (e.g. 2 hours) | Automated session test running 20 commits in succession with 0 intermediate interrupts. |
+| **Prompt Frequency** | Exactly 1 prompt per task / mandate (persistent across restarts) | Automated session test running 20 commits in succession across simulated process restarts with 0 intermediate interrupts. |
 | **Human False-Positive Rate** | 0.00% | Automated test simulating human terminal and IDE GUI commits, ensuring 0% are intercepted by the agent key. |
 | **GitHub Verification Rate** | 100% "Verified" badge compatibility | Cryptographic test validating output with `/usr/bin/ssh-keygen -Y verify` against allowed signers. |
 | **Fail-Closed Security** | 100% fail-closed on invalid token / expired lease | Test suites verifying that corrupted, forged, or expired tokens reject signing without fallback. |

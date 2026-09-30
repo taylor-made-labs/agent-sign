@@ -28,7 +28,7 @@ When pairing with autonomous AI coding agents (**Claude Code**, **Cursor**, **Go
 | Feature | Without Agent-Sign | Turn Off GPG/SSH | Export Personal Key | 🔏 **With Agent-Sign** |
 | :--- | :---: | :---: | :---: | :---: |
 | **GitHub "Verified" Badge** | ✅ Yes | ❌ No (Unverified) | ✅ Yes | ✅ **Yes (Dedicated Agent Key)** |
-| **Hardware / Biometric Prompts** | ❌ On *every* commit | ✅ None | ✅ None | ✅ **Once per 2h lease session** |
+| **Hardware / Biometric Prompts** | ❌ On *every* commit | ✅ None | ✅ None | ✅ **Once per task / mandate (persistent)** |
 | **Personal Key Security** | ✅ Protected | ✅ Protected | ❌ Catastrophic Risk | ✅ **100% Isolated & Untouched** |
 | **Human Commit Protection** | ✅ Yes | ❌ No | ❌ Agent identity mixup | ✅ **100% Isolated (TTY & GUI)** |
 | **Branch Protection Rules** | ❌ Fails / Blocked | ❌ Fails / Blocked | ❌ Overwrites human rules | ✅ **Protected (`main` guarded)** |
@@ -145,17 +145,17 @@ Click **Approve**. All subsequent commits for the next 2 hours sign silently in 
 |                      (Touch ID / PIN)         /             \                     |
 |                              |               v               v                    |
 |                              v          Sign Buffer     Trigger Prompt            |
-|                        Human Commit     Headlessly      Once for 2hr Lease        |
+|                        Human Commit     Headlessly      Once per Mandate / Task   |
 |                                         with Sub-Key    (GUI / TTY / Auto)        |
 +-----------------------------------------------------------------------------------+
 ```
 
 ### The Three Components
 
-1. **`agent-signd` (Session Lease Daemon)**:
-   A lightweight background daemon running via launchd (macOS) or systemd (Linux). It holds the dedicated Ed25519 agent private key, enforces time-limited session leases (default 2h), guards protected branches (`main`/`master`), and applies sliding-window rate limiting.
-2. **`agent-sign` (`gpg.ssh.program` Multiplexer)**:
-   Registered in Git as your SSH signing program. If a commit lacks an agent event token, it delegates directly to your configured personal signing program (e.g. 1Password `op-ssh-sign`, YubiKey, or `/usr/bin/ssh-keygen`). If an agent token is present, it validates the lease and signs with the agent sub-key.
+1. **`agent-signd` (Credential & Mandate Daemon)**:
+   A lightweight background daemon running via launchd (macOS) or systemd (Linux). It holds the dedicated Ed25519 agent private key, manages **persistent worker identity mandates** (persisted across agent crashes and system reboots), guards protected branches (`main`/`master`), and applies sliding-window rate limiting.
+2. **`agent-sign` (`gpg.ssh.program` Multiplexer & CLI)**:
+   Registered in Git as your SSH signing program and available as a management CLI (`agent-sign leases`, `agent-sign revoke`, `agent-sign doctor`). If a commit lacks an agent event token, it delegates directly to your configured personal signing program (e.g. 1Password `op-ssh-sign`, YubiKey, or `/usr/bin/ssh-keygen`). If an agent token is present, it validates the lease mandate and signs with the agent sub-key.
 3. **`agent-git` (Environment Interceptor & Attribution Engine)**:
    Installed in the agent's tool PATH as `git`. When an agent executes `git commit`, `agent-git` requests a single-use token from `agent-signd`, injects attribution metadata, and invokes real git.
 
@@ -190,8 +190,20 @@ Configuration is managed in `~/.agent-sign/config.toml` (or at repo root in `.ag
 # Documentation: https://github.com/taylor-made-labs/agent-sign
 
 [security]
-# Session lease duration before re-approval is needed (e.g. "30m", "2h", "1d")
+# Lease mode: "identity" (default persistent worker mandate), "timed" (wall-clock TTL), or "process"
+lease_mode = "identity"
+
+# Lease scope: "branch" (default, bound to current task branch) or "repo" (valid across all non-protected branches)
+lease_scope = "branch"
+
+# Wall-clock duration used if lease_mode is set to "timed" (e.g. "30m", "2h", "1d")
 default_lease_duration = "2h"
+
+# Optional maximum ceiling duration for identity leases (e.g. "24h", "7d")
+# max_lease_ceiling = "24h"
+
+# Automatically revoke mandate when branch is deleted or merged
+auto_revoke_on_branch_delete = true
 
 # Protect production branches (agent commits to these branches are blocked)
 allow_main_branch = false
@@ -229,19 +241,28 @@ fallback_program = "/Applications/1Password.app/Contents/MacOS/op-ssh-sign"
 ## CLI Cheatsheet & Day-to-Day Commands
 
 ```bash
-# Run full system diagnostics and health audit
-~/.agent-sign/bin/agent-sign doctor
+# List all active worker identity mandates & leases
+agent-sign leases
+
+# Check daemon health and view active leases
+agent-sign status
+
+# Revoke an active mandate for a specific repository
+agent-sign revoke <repo>
+
+# Revoke all active agent mandates immediately
+agent-sign revoke --all
+
+# Run full system diagnostics and security health audit
+agent-sign doctor
 
 # Run an ephemeral 2-minute sandbox demo
 ./scripts/demo-sandbox.sh
 
-# Check daemon health & active leases
-~/.agent-sign/bin/agent-signd status
-
 # Manually generate or verify keypairs
-~/.agent-sign/bin/agent-signd setup
+agent-signd setup
 
-# Stop the daemon
+# Stop or restart the daemon
 pkill -f agent-signd
 
 # Verify a commit signature locally using Git
