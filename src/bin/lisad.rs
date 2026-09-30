@@ -58,6 +58,9 @@ enum Commands {
     Status,
     /// Run daemon in foreground
     Run,
+    /// Move ~/.agent-sign to ~/.lisa (leaving a link) and report what was done.
+    /// `run` and `setup` do this automatically on start.
+    Migrate,
 }
 
 struct DaemonState {
@@ -72,15 +75,52 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     match cli.command {
-        Some(Commands::Setup) => run_setup(),
+        Some(Commands::Setup) => {
+            migrate_on_start()?;
+            run_setup()
+        }
         Some(Commands::Status) => run_status(cli.socket.as_deref()),
-        Some(Commands::Run) | None => run_daemon(
-            cli.socket.as_deref(),
-            cli.config.as_deref(),
-            cli.allow_main,
-            cli.auto_approve,
+        Some(Commands::Migrate) => {
+            migrate_on_start()?;
+            Ok(())
+        }
+        Some(Commands::Run) | None => {
+            migrate_on_start()?;
+            run_daemon(
+                cli.socket.as_deref(),
+                cli.config.as_deref(),
+                cli.allow_main,
+                cli.auto_approve,
+            )
+        }
+    }
+}
+
+/// Moves an agent-sign home to `~/.lisa` before anything reads or creates
+/// state, so an upgrade needs no action from the person.
+///
+/// A conflict (both directories hold state) stops the service: carrying on
+/// could mean signing with a different key than the one GitHub and
+/// `allowed_signers` know. Any other failure is reported and the service
+/// carries on with whichever directory `lisa::paths::state_dir` finds, which
+/// is the old one when the move was undone.
+fn migrate_on_start() -> Result<(), Box<dyn std::error::Error>> {
+    use lisa::migrate::{MigrationError, MigrationOutcome, migrate_state_dir};
+
+    match migrate_state_dir(&lisa::paths::home_dir()) {
+        Ok(MigrationOutcome::NothingToMigrate) | Ok(MigrationOutcome::AlreadyMigrated) => {}
+        Ok(outcome) => eprintln!("[lisad] {}", outcome),
+        Err(e @ (MigrationError::Conflict { .. } | MigrationError::NotADirectory { .. })) => {
+            eprintln!("[lisad] Refusing to start: {}", e);
+            return Err(Box::new(e));
+        }
+        Err(e) => eprintln!(
+            "[lisad] Migration to ~/.lisa did not complete: {} (using {})",
+            e,
+            get_state_dir().display()
         ),
     }
+    Ok(())
 }
 
 /// The state directory: `~/.lisa`, or `~/.agent-sign` if it has not been

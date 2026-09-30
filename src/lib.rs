@@ -12,6 +12,7 @@ pub mod config;
 pub mod crypto;
 pub mod interceptor;
 pub mod lease;
+pub mod migrate;
 pub mod multiplexer;
 pub mod paths;
 pub mod protocol;
