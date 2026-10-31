@@ -25,7 +25,8 @@
 //! an identity outside this machine's agents' domain or with an agent name
 //! that isn't allowed or is a person's (see
 //! `agent_sign::attribution::IdentityPolicy`; the people's accounts on the
-//! machine are read once, at start: `agent_sign::accounts`), and it
+//! machine are read once, at start: `agent_sign::accounts`; if that read
+//! fails, the service refuses to start), and it
 //! refuses to sign a commit whose committer date lies outside the signing
 //! certificate's validity window (`SessionSigner::check_commit_date`): git
 //! checks a certificate at the commit's own date, so a commit backdated or
@@ -381,7 +382,22 @@ fn run_daemon(
         .map(Path::to_path_buf)
         .unwrap_or_else(|| agent_sign::paths::state_dir().join("config.toml"));
     let (human_name, human_email) = agent_sign::config::human_set_in_file(&config_path);
-    let accounts = agent_sign::accounts::persons_accounts();
+    // A failed read stops the service here, before its socket exists: run
+    // with no accounts, it would certify an agent under any account holder's
+    // name (31 Oct 2026 follow-up, item 3).
+    let accounts = match agent_sign::accounts::persons_accounts() {
+        Ok(accounts) => accounts,
+        Err(e) => {
+            eprintln!(
+                "[agent-signd] refusing to start: {e}. agent-sign reads the people's accounts \
+                 on this machine at start so that no agent is ever certified under a person's \
+                 name, and without them it can't keep that promise. Check that the account \
+                 database (/etc/passwd and the name service on Linux, Directory Services on \
+                 macOS) can be read, then start the service again"
+            );
+            std::process::exit(1);
+        }
+    };
     let identity = config
         .identity
         .policy()

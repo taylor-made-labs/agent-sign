@@ -52,6 +52,16 @@ libc = "=0.2.189"
 # here. The exact version is pinned here as well as in Cargo.lock, so an
 # upgrade is its own change; only the features the service calls are on.
 ssh-key = { version = "=0.6.7", default-features = false, features = ["alloc", "ed25519"] }
+# Unicode NFKC normalisation for people's names (31 Oct 2026): a person's
+# name is compared with agents' names after NFKC and case folding, so a
+# `[identity] people` entry, a `[human]` name or an account's full name
+# written in fullwidth letters ("Ｔａｙｌｏｒ") still protects "taylor".
+# unicode-normalization is the unicode-rs project's widely used
+# implementation (MIT OR Apache-2.0, with tinyvec, Zlib OR Apache-2.0 OR
+# MIT); writing the Unicode tables by hand would be more code of our own to
+# audit. The exact version is pinned here as well as in Cargo.lock, so an
+# upgrade is its own change.
+unicode-normalization = "=0.1.24"
 
 # macOS only: the bridge to the system's LocalAuthentication framework
 # (Touch ID, Apple Watch, or the login password), which the service uses to

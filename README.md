@@ -131,6 +131,15 @@ tool part, its **slug**: lowercase letters and digits joined by single `-`
 principal it signs for has any other shape, and the slug must be an
 [allowed agent name](#allowed-agent-names).
 
+The name itself becomes the author name on the agent's commits, so it must
+be **printable ASCII**: letters A-Z and a-z, digits, spaces and punctuation
+("My Bot (beta) #2" is fine). Any other character is refused, and the
+agent's commits get no signature ("agent identity refused: the display name
+... has characters that aren't printable ASCII"). Letters from another
+alphabet can look exactly like a person's name in `git log`: "Taylor" with
+its "a" swapped for the Cyrillic letter a (U+0430) reads as Taylor, and
+Unicode normalisation can't tell them apart. Name the agent in plain ASCII instead.
+
 A commit with no terminal and no mark at all (your editor's commit button,
 a GUI, or an agent that doesn't say it's one) is left to git: unsigned,
 under git's own names, with nothing asked. agent-sign can't tell it from
@@ -185,7 +194,11 @@ whole or any word of them (as a slug), whatever `allowed_agents` says:
   the full name of every account with a login shell and a person's user id
   (1000 and up on Linux, 501 and up on macOS), except the account agent-sign
   runs as. The service reads them once, when it starts, from the system's
-  account database.
+  account database. If it can't read them, it doesn't start.
+
+Names are compared without regard to case and after Unicode NFKC
+normalisation, on both sides: "Taylor", "TAYLOR" and fullwidth "Ｔａｙｌｏｒ"
+are the same name, wherever they are written.
 
 If `allowed_agents` lists one of the first three, the service refuses to
 start and says which entry to remove. The service also refuses each

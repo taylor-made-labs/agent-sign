@@ -74,15 +74,21 @@ pub struct IdentityConfig {
 pub const MAX_PERSON_NAME_LEN: usize = 64;
 
 /// Whether `name` can be an entry of `[identity] people`: 1 to
-/// [`MAX_PERSON_NAME_LEN`] characters, at least one of them an ASCII letter
-/// or digit (agents' names are made of those, so a name without any could
-/// never match one and would protect nothing), and no control character,
-/// `"` or `\` (so the installer can write it into the file as it is). The
-/// same rule as `is_valid_person_name` in scripts/install.sh.
+/// [`MAX_PERSON_NAME_LEN`] characters, at least one ASCII letter or digit
+/// once it is [`crate::attribution::normalize_name`]d (agents' names are made
+/// of those, so a name without any could never match one and would protect
+/// nothing; fullwidth "ＴＡＹＬＯＲ" normalises to "taylor", so it counts),
+/// and no control character, `"` or `\` (so the installer can write it into
+/// the file as it is). `is_valid_person_name` in scripts/install.sh is the
+/// same rule without the normalising, so the installer is stricter: it
+/// refuses a name whose only letters are fullwidth, which can still be
+/// written into the file by hand.
 pub fn check_person_name(name: &str) -> Result<(), String> {
     let ok = !name.trim().is_empty()
         && name.chars().count() <= MAX_PERSON_NAME_LEN
-        && name.chars().any(|c| c.is_ascii_alphanumeric())
+        && crate::attribution::normalize_name(name)
+            .chars()
+            .any(|c| c.is_ascii_alphanumeric())
         && !name
             .chars()
             .any(|c| c.is_control() || c == '"' || c == '\\');

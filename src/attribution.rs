@@ -37,6 +37,19 @@
 //! from git now; [`IdentityPolicy::check`] holds them, so the service
 //! refuses at token issue whatever any client does.
 //!
+//! Names are compared after Unicode NFKC normalisation and case folding,
+//! on both sides ([`normalize_name`], 31 Oct 2026 follow-up): "Taylor",
+//! "TAYLOR" and fullwidth "Ｔａｙｌｏｒ" are the same name, whether they are
+//! written in `[identity] people`, the `[human]` name, an account's login or
+//! full name, or an agent's name.
+//!
+//! An agent's display name is printable ASCII only (same follow-up): it
+//! becomes the author name on the agent's commits, and NFKC can't catch a
+//! look-alike from another alphabet, such as "T\u{430}ylor" (with a
+//! Cyrillic small a), which reads as a person's name in `git log`. So
+//! [`AgentIdentity::check_in`] refuses any other character, and the service
+//! refuses a token for such an identity.
+//!
 //! These are claims made by processes running as the same user as the
 //! person: attribution, not a security boundary, until agents run under
 //! their own OS accounts.
@@ -45,6 +58,7 @@ use crate::config::{AgentConfig, AttributionConfig, HumanConfig};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use unicode_normalization::UnicodeNormalization;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -132,16 +146,35 @@ pub const WIDELY_USED_AGENT_SLUGS: &[&str] = &[
 /// administrator, not an agent.
 pub const RESERVED_PERSON_NAMES: &[&str] = &["root", "admin", "administrator"];
 
+/// `name` as agent-sign compares names: Unicode NFKC normalisation, then
+/// lowercase, then NFKC again (lowercasing can undo a normal form). So
+/// "Taylor", "TAYLOR" and fullwidth "Ｔａｙｌｏｒ" all become "taylor".
+/// Every person's name (the `[human]` name and email, `[identity] people`,
+/// and accounts' login and full names) goes through this before it is
+/// slugged, and so does an agent's slug before it is compared with them.
+/// Look-alikes from other alphabets (a Cyrillic small a, U+0430) are not folded by NFKC:
+/// the ASCII rule on display names ([`AgentIdentity::check_in`]) is what
+/// stops those.
+pub fn normalize_name(name: &str) -> String {
+    name.nfkc()
+        .collect::<String>()
+        .to_lowercase()
+        .nfkc()
+        .collect()
+}
+
 /// The agent names a person's `name` could pass for: the slug of the whole
-/// name and each word of it ("Dana Example" gives `dana-example`, `dana` and
-/// `example`). Only ASCII letters and digits make up a slug, so a name with
-/// none of them gives nothing (it can never be an agent's name), never the
-/// `agent` that [`slug_of`] falls back to.
+/// [`normalize_name`]d name and each word of it ("Dana Example" gives
+/// `dana-example`, `dana` and `example`; fullwidth "Ｄａｎａ" gives `dana`).
+/// Only ASCII letters and digits make up a slug, so a name with none of them
+/// after normalising gives nothing (it can never be an agent's name), never
+/// the `agent` that [`slug_of`] falls back to.
 pub fn person_name_slugs(name: &str) -> Vec<String> {
+    let name = normalize_name(name);
     if !name.chars().any(|c| c.is_ascii_alphanumeric()) {
         return Vec::new();
     }
-    let full = slug_of(name);
+    let full = slug_of(&name);
     let mut slugs: Vec<String> = full.split('-').map(str::to_string).collect();
     if !slugs.contains(&full) {
         slugs.push(full);
@@ -271,8 +304,10 @@ impl IdentityPolicy {
         BUILT_IN_AGENT_SLUGS.contains(&slug) || WIDELY_USED_AGENT_SLUGS.contains(&slug)
     }
 
-    /// The person's name `slug` is, if it is one.
+    /// The person's name `slug` is, if it is one. Both sides are compared
+    /// [`normalize_name`]d (the people's slugs already are).
     pub fn person(&self, slug: &str) -> Option<&PersonName> {
+        let slug = normalize_name(slug);
         self.persons.iter().find(|p| p.slug == slug)
     }
 
@@ -426,8 +461,39 @@ impl AgentIdentity {
         {
             return bad("the display name must be 1 to 64 printable characters, without < or >");
         }
+        if !is_printable_ascii(&self.name) {
+            return Err(format!(
+                "agent identity refused: the display name \"{}\" has characters that aren't \
+                 printable ASCII (shown here as \\u{{...}}). An agent's display name becomes \
+                 its commits' author name, and letters from other alphabets can look exactly \
+                 like a person's name, so agent-sign takes only printable ASCII: letters A-Z \
+                 and a-z, digits, spaces and punctuation. Set AGENT_SIGN_AGENT_NAME to such a \
+                 name (\"My Bot 2\", say)",
+                escape_non_ascii(&self.name)
+            ));
+        }
         Ok(())
     }
+}
+
+/// Whether every character of `name` is printable ASCII (space to `~`).
+fn is_printable_ascii(name: &str) -> bool {
+    name.chars().all(|c| (' '..='~').contains(&c))
+}
+
+/// `name` with each character that isn't printable ASCII written as
+/// `\u{hex}`, so a refusal shows a look-alike for what it is ("T\u{430}ylor",
+/// not a name that looks like "Taylor").
+fn escape_non_ascii(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if (' '..='~').contains(&c) {
+                c.to_string()
+            } else {
+                format!("\\u{{{:x}}}", c as u32)
+            }
+        })
+        .collect()
 }
 
 /// Whether `slug` can name an agent: what [`slug_of`] makes, 1 to 64
@@ -925,6 +991,55 @@ mod identity_tests {
         );
         assert_eq!(person_name_slugs("Taylor"), ["taylor"]);
         assert!(person_name_slugs("李明").is_empty());
+    }
+
+    /// 31 Oct 2026 follow-up, item (2): names are compared after NFKC and
+    /// case folding, on both sides.
+    #[test]
+    fn names_are_compared_after_nfkc_and_case_folding() {
+        let fullwidth = "\u{FF34}\u{FF41}\u{FF59}\u{FF4C}\u{FF4F}\u{FF52}";
+        for name in ["Taylor", "TAYLOR", "taylor", fullwidth] {
+            assert_eq!(normalize_name(name), "taylor", "{name:?}");
+            assert_eq!(person_name_slugs(name), ["taylor"], "{name:?}");
+        }
+        assert_eq!(
+            person_name_slugs("\u{FF24}\u{FF41}\u{FF4E}\u{FF41} Example"),
+            ["dana", "example", "dana-example"]
+        );
+        let policy = IdentityPolicy::new(None, &["taylor".to_string()])
+            .with_persons(PersonName::all_of(fullwidth, "a person's name"));
+        let id = AgentIdentity::new("taylor", "TAYLOR", Some("s"));
+        let e = policy.check(&id).unwrap_err();
+        assert!(e.contains("allowed_agents") && e.contains("taylor"), "{e}");
+        assert!(policy.person("TAYLOR").is_some());
+    }
+
+    /// 31 Oct 2026 follow-up, item (1): a display name is printable ASCII
+    /// only, so a look-alike can't become a commit's author name.
+    #[test]
+    fn a_display_name_is_printable_ascii_only() {
+        let policy = IdentityPolicy::new(None, &["t-ylor".to_string(), "my-bot-2".to_string()]);
+        for name in ["T\u{0430}ylor", "\u{FF34}aylor", "Ag\u{00E9}nt"] {
+            let id = AgentIdentity::new(&slug_of(name), name, Some("s"));
+            let e = id.check().unwrap_err();
+            assert!(
+                e.contains("ASCII") && e.contains("AGENT_SIGN_AGENT_NAME"),
+                "{e}"
+            );
+            assert!(policy.check(&id).is_err(), "{name:?}");
+        }
+        let e = AgentIdentity::new("t-ylor", "T\u{0430}ylor", None)
+            .check()
+            .unwrap_err();
+        assert!(e.contains("T\\u{430}ylor"), "{e}");
+        for name in [
+            "My Bot 2",
+            "My Bot (beta) #2",
+            "a~!@#$%^&*()_+={}[]|:;'\",.?/`",
+        ] {
+            let id = AgentIdentity::new(&slug_of(name), name, Some("s"));
+            assert!(id.check().is_ok(), "{name:?}: {:?}", id.check());
+        }
     }
 
     #[test]

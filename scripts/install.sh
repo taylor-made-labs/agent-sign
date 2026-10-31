@@ -61,7 +61,9 @@ is_valid_machine_label() {
 # outside a UTF-8 locale, so a long non-ASCII name may be refused here
 # though the service would take it), at least one letter a-z or digit, and
 # no quotes, backslashes or control characters, so it goes into config.toml
-# as it is.
+# as it is. The service also counts letters that Unicode NFKC turns into
+# a-z (fullwidth letters); this check doesn't normalise, so it refuses
+# such a name, which can still be written into config.toml by hand.
 is_valid_person_name() {
     local name="$1"
     [ -n "${name//[[:space:]]/}" ] && [ "${#name}" -le 64 ] || return 1
