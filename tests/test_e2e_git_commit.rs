@@ -2,6 +2,10 @@
 //! each in a temporary home with its own socket.
 //!
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,6 +69,7 @@ fn start_test_daemon(dir: &Path, bins: &Bins) -> TestDaemon {
 
     // Spawn daemon with test socket and auto-approve
     let child = Command::new(daemon_bin)
+        .die_with_parent()
         .arg("--socket")
         .arg(&socket_path)
         .arg("--auto-approve")
@@ -357,6 +362,7 @@ fn scenario_allow_main_branch_when_configured(bins: &Bins) {
 
     // Spawn daemon with --allow-main and --auto-approve
     let mut child = Command::new(daemon_bin)
+        .die_with_parent()
         .arg("--socket")
         .arg(&socket_path)
         .arg("--allow-main") // Explicitly permit main branch commits

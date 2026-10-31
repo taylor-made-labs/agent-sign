@@ -54,6 +54,10 @@
 
 #![allow(dead_code)]
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use base64::Engine;
 use std::ffi::OsString;
 use std::fs;
@@ -292,6 +296,7 @@ impl World {
     fn service_command(&self) -> Command {
         let log = fs::File::create(self.home.join("service.log")).unwrap();
         let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-signd")));
+        cmd.die_with_parent();
         cmd.arg("--socket")
             .arg(&self.socket)
             .arg("--auto-approve")

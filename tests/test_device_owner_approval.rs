@@ -11,6 +11,10 @@
 //! reason: that is the manual check in the release checklist (and the ignored
 //! test below).
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -413,6 +417,7 @@ fn start(dir: &Path, setup: Setup) -> Service {
     )
     .unwrap();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-signd"));
+    cmd.die_with_parent();
     cmd.arg("--socket")
         .arg(&socket)
         .env("HOME", dir)

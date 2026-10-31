@@ -37,6 +37,10 @@
 
 #![cfg(target_os = "linux")]
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::io::{self, Read};
 use std::os::unix::fs::{FileExt, MetadataExt};
@@ -87,6 +91,7 @@ fn start_daemon() -> Daemon {
     fs::write(&global_config, "").unwrap();
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-signd"));
+    cmd.die_with_parent();
     cmd.env_clear();
     for keep in ["TMPDIR", "USER", "LOGNAME", "LANG", "LC_ALL", "PATH"] {
         if let Some(v) = std::env::var_os(keep) {

@@ -623,6 +623,15 @@ fn run_doctor() -> ExitCode {
         warnings += 1;
     }
 
+    // 3b. What an agent's signature proves today, said plainly so a passing
+    // health check isn't read as more (security review fix round, 31 Oct
+    // 2026). Not a warning: nothing here can fix it yet.
+    println!(
+        "  \x1b[36mi\x1b[0m Agents' names are {}: an agent's Good signature means \
+         agent-sign, or a program in this account, made it, not that the named agent proved who it is",
+        agent_sign::agents_ca::CLAIMED
+    );
+
     // 4. Check Allowed Signers
     let allowed_file_out = Command::new("git")
         .args(["config", "--global", "gpg.ssh.allowedSignersFile"])

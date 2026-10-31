@@ -33,6 +33,10 @@
 //! touches the real home, services or processes. Every run is bounded in
 //! time.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
@@ -280,6 +284,7 @@ impl World {
             .open(self.home.join("service.log"))
             .unwrap();
         let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-signd")));
+        cmd.die_with_parent();
         cmd.arg("--socket")
             .arg(&self.socket)
             .env("AGENT_SIGN_TEST_AUTH", "fail")

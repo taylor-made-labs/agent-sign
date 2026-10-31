@@ -23,7 +23,9 @@
 //! The service is the authority on whose names get certificates: it reads
 //! `[identity]` from the user's own config at start, and refuses a token for
 //! an identity outside this machine's agents' domain or with an agent name
-//! that isn't allowed (see `agent_sign::attribution::IdentityPolicy`), and it
+//! that isn't allowed or is a person's (see
+//! `agent_sign::attribution::IdentityPolicy`; the people's accounts on the
+//! machine are read once, at start: `agent_sign::accounts`), and it
 //! refuses to sign a commit whose committer date lies outside the signing
 //! certificate's validity window (`SessionSigner::check_commit_date`): git
 //! checks a certificate at the commit's own date, so a commit backdated or
@@ -371,10 +373,54 @@ fn run_daemon(
     let base_dir = get_state_dir();
     // The config's [identity] was checked when it loaded (a bad machine name
     // stops the service there, before the authority is made).
-    let identity = config.identity.policy();
+    // People's names, never certified as agents' (M2, 31 Oct 2026): the
+    // reserved names and `[identity] people` (in the policy already), the
+    // `[human]` the config file sets itself (never git's), and the people's
+    // accounts on this machine, read once, now. None of it comes from git.
+    let config_path = custom_config
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| agent_sign::paths::state_dir().join("config.toml"));
+    let (human_name, human_email) = agent_sign::config::human_set_in_file(&config_path);
+    let accounts = agent_sign::accounts::persons_accounts();
+    let identity = config
+        .identity
+        .policy()
+        .with_persons(agent_sign::attribution::PersonName::of_human(
+            human_name.as_deref(),
+            human_email.as_deref(),
+        ))
+        .with_persons(agent_sign::accounts::names_of(&accounts));
     eprintln!(
         "[agent-signd] agents' names: <agent>.<session>@{}",
         identity.domain
+    );
+    eprintln!(
+        "[agent-signd] never an agent's name: root, admin, administrator{}{}{}",
+        if config.identity.people.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", the {} people in [identity] people",
+                config.identity.people.len()
+            )
+        },
+        if human_name.is_some() || human_email.is_some() {
+            ", the [human] name and email"
+        } else {
+            ""
+        },
+        if accounts.is_empty() {
+            String::new()
+        } else {
+            format!(
+                ", and the people's accounts on this machine ({})",
+                accounts
+                    .iter()
+                    .map(|a| a.login.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        }
     );
     // Before any private key exists: no core files, and (Linux) no other
     // program of this user can read this memory. Fails closed.
@@ -899,8 +945,6 @@ fn sign_candidate(
         if current.id != terms.lease_id {
             return Err("the original signing lease was revoked or replaced".into());
         }
-        st.lease_engine
-            .record_signature(&terms.repo, &terms.branch)?;
     }
     if st.lease_engine.is_branch_blocked(&terms.branch) {
         return Err(format!(
@@ -928,6 +972,13 @@ fn sign_candidate(
         .signers
         .signer_for(st.ca.as_ref(), &terms.identity.principal)?;
     signer.check_commit_date(&buffer)?;
+    // Recorded as a use of the lease (its commit count and idle clock) only
+    // now, once nothing can refuse the signature: a commit refused for its
+    // date was recorded before (security review fix round, 31 Oct 2026, L8).
+    if run {
+        st.lease_engine
+            .record_signature(&terms.repo, &terms.branch)?;
+    }
     Ok(signer.sign_git_buffer(&buffer))
 }
 

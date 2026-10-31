@@ -12,10 +12,11 @@
 //! misspelt `approval` that fell back to the default would quietly mean no
 //! approval at all.
 //!
-//! `[identity]` (the machine's name and the allowed agent names, see
-//! [`IdentityConfig`]) is read only from the user's own file: a repository's
-//! file can't set it (it is ignored there, like every table but
-//! `[security]`), since it decides whose names the service certifies.
+//! `[identity]` (the machine's name, the allowed agent names and the
+//! people's names never allowed, see [`IdentityConfig`]) is read only from
+//! the user's own file: a repository's file can't set it (it is ignored
+//! there, like every table but `[security]`), since it decides whose names
+//! the service certifies.
 
 use crate::attribution::AttributionMode;
 use crate::paths;
@@ -58,13 +59,66 @@ pub struct IdentityConfig {
     /// refused here (see [`IdentityConfig::check_against`]).
     #[serde(default)]
     pub allowed_agents: Vec<String>,
+    /// People's names, such as "Taylor" or "Dana Example": no agent is ever
+    /// certified under one, or under any word of one, whatever
+    /// `allowed_agents` says (security review fix round, 31 Oct 2026, M2).
+    /// For the people who use this machine and whose names agent-sign can't
+    /// know otherwise: git's `user.name` may be an agent's, and a person may
+    /// have no account here. `install.sh --person <name>` adds one. Each
+    /// must pass [`check_person_name`].
+    #[serde(default)]
+    pub people: Vec<String>,
+}
+
+/// The longest entry of `[identity] people`, in characters.
+pub const MAX_PERSON_NAME_LEN: usize = 64;
+
+/// Whether `name` can be an entry of `[identity] people`: 1 to
+/// [`MAX_PERSON_NAME_LEN`] characters, at least one of them an ASCII letter
+/// or digit (agents' names are made of those, so a name without any could
+/// never match one and would protect nothing), and no control character,
+/// `"` or `\` (so the installer can write it into the file as it is). The
+/// same rule as `is_valid_person_name` in scripts/install.sh.
+pub fn check_person_name(name: &str) -> Result<(), String> {
+    let ok = !name.trim().is_empty()
+        && name.chars().count() <= MAX_PERSON_NAME_LEN
+        && name.chars().any(|c| c.is_ascii_alphanumeric())
+        && !name
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\\');
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "[identity] people lists {name:?}, which isn't a person's name agent-sign can use: \
+             use 1 to {MAX_PERSON_NAME_LEN} characters, with at least one letter a-z or digit, \
+             and no quotes, backslashes or control characters (such as \"Taylor\" or \
+             \"Dana Example\")"
+        ))
+    }
 }
 
 impl IdentityConfig {
     /// The service's and the wrapper's [`crate::attribution::IdentityPolicy`]
     /// for these settings (which must have been checked).
+    /// It refuses the reserved names and every name in `people`; the service
+    /// adds the configured `[human]` and the machine's people's accounts.
     pub fn policy(&self) -> crate::attribution::IdentityPolicy {
         crate::attribution::IdentityPolicy::new(self.machine.as_deref(), &self.allowed_agents)
+            .with_persons(self.people_names())
+    }
+
+    /// The names in `people`, as the policy refuses them.
+    pub fn people_names(&self) -> Vec<crate::attribution::PersonName> {
+        self.people
+            .iter()
+            .flat_map(|name| {
+                crate::attribution::PersonName::all_of(
+                    name,
+                    &format!("a person's name ([identity] people lists {name:?})"),
+                )
+            })
+            .collect()
     }
 
     /// The agents' domain these settings give (see
@@ -73,9 +127,10 @@ impl IdentityConfig {
         crate::attribution::agents_domain(self.machine.as_deref())
     }
 
-    /// Whether these settings read: a valid machine name if one is set, and
-    /// every allowed agent a slug. Needs nothing but the settings, so the git
-    /// wrapper can check them without running git.
+    /// Whether these settings read: a valid machine name if one is set,
+    /// every allowed agent a slug, and every person's name usable. Needs
+    /// nothing but the settings, so the git wrapper can check them without
+    /// running git.
     pub fn check(&self) -> Result<(), String> {
         if let Some(machine) = &self.machine {
             crate::attribution::check_machine_label(machine)?;
@@ -89,34 +144,42 @@ impl IdentityConfig {
                 ));
             }
         }
+        for name in &self.people {
+            check_person_name(name)?;
+        }
         Ok(())
     }
 
-    /// [`IdentityConfig::check`], and no allowed agent is the person's own
-    /// name: the slug of `human`'s name, any word of it, or the part of their
-    /// email before the `@`. An agent named after the person would get a Good
-    /// signature under the person's name, which is what per-agent identities
-    /// exist to prevent, so such a config is refused rather than the entry
-    /// silently skipped.
+    /// [`IdentityConfig::check`], and no allowed agent is a person's name:
+    /// a reserved one ([`crate::attribution::RESERVED_PERSON_NAMES`]), a name
+    /// in `people` or any word of one, or `human`'s name, any word of it, or
+    /// the part of their email before the `@` (as before). An agent named
+    /// after a person would get a Good signature under the person's name,
+    /// which is what per-agent identities exist to prevent, so such a config
+    /// is refused rather than the entry silently skipped. The service holds
+    /// the same names again at each token ([`crate::attribution::IdentityPolicy::check`]),
+    /// together with the machine's people's accounts.
     pub fn check_against(&self, human: &HumanConfig) -> Result<(), String> {
         self.check()?;
-        let full = crate::attribution::slug_of(&human.name);
-        let mut persons: Vec<String> = full.split('-').map(str::to_string).collect();
-        persons.push(full);
-        if let Some((local, _)) = human.email.split_once('@') {
-            persons.push(crate::attribution::slug_of(local));
-        }
-        if let Some(slug) = self
-            .allowed_agents
-            .iter()
-            .find(|slug| persons.iter().any(|p| p == *slug))
-        {
-            return Err(format!(
-                "[identity] allowed_agents lists {slug:?}, which is the person's own name \
-                 ({:?} <{}>): agent-sign never certifies an agent under a person's name. \
-                 Remove it from allowed_agents",
-                human.name, human.email
-            ));
+        let mut persons = crate::attribution::PersonName::reserved();
+        persons.extend(self.people_names());
+        persons.extend(crate::attribution::PersonName::of_human(
+            Some(&human.name),
+            Some(&human.email),
+        ));
+        for slug in &self.allowed_agents {
+            let builtin = crate::attribution::BUILT_IN_AGENT_SLUGS.contains(&slug.as_str())
+                || crate::attribution::WIDELY_USED_AGENT_SLUGS.contains(&slug.as_str());
+            if builtin {
+                continue;
+            }
+            if let Some(person) = persons.iter().find(|p| &p.slug == slug) {
+                return Err(format!(
+                    "[identity] allowed_agents lists {slug:?}, which is {}: agent-sign never \
+                     certifies an agent under a person's name. Remove it from allowed_agents",
+                    person.source
+                ));
+            }
         }
         Ok(())
     }
@@ -690,6 +753,31 @@ pub fn tighten_with_repo_file(config: &mut Config, file: &toml::Value) -> Vec<St
     ignored
 }
 
+/// The `[human]` name and email the config file at `path` sets itself, if
+/// it sets them: unlike [`HumanConfig`], never git's `user.name` and
+/// `user.email`, which it falls back to. The service refuses these as agents'
+/// names (see [`crate::attribution::PersonName::of_human`]); a person's name
+/// that would come from git is never relied on, because on a machine whose
+/// agents set `user.name` themselves git names no person (M2, 31 Oct 2026).
+/// A file that is missing or can't be read sets nothing (the service has
+/// already checked it at start).
+pub fn human_set_in_file(path: &Path) -> (Option<String>, Option<String>) {
+    let Some(file) = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|c| toml::from_str::<toml::Value>(&c).ok())
+    else {
+        return (None, None);
+    };
+    let get = |key: &str| {
+        file.get("human")
+            .and_then(|h| h.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.trim().is_empty())
+            .map(str::to_string)
+    };
+    (get("name"), get("email"))
+}
+
 impl Config {
     /// The config in an explicit file (`agent-signd --config`): it must
     /// exist and pass [`Config::check_file`].
@@ -979,6 +1067,7 @@ mod identity_config_tests {
         IdentityConfig {
             machine: None,
             allowed_agents: slugs.iter().map(|s| s.to_string()).collect(),
+            people: Vec::new(),
         }
     }
 
@@ -995,6 +1084,55 @@ mod identity_config_tests {
             assert!(e.contains("allowed_agents"), "{e}");
         }
         assert!(listing(&["My Bot"]).check().is_err());
+    }
+
+    /// M2 (31 Oct 2026): the reserved names and the people listed are
+    /// refused with a [human] that names nobody in particular, and the
+    /// people's names must be usable.
+    #[test]
+    fn reserved_names_and_listed_people_are_never_allowed_agents() {
+        let agent_git = human("work-loop agent on hetzner", "agent@example.com");
+        for slug in ["root", "admin", "administrator"] {
+            let e = listing(&[slug]).check_against(&agent_git).unwrap_err();
+            assert!(e.contains("allowed_agents") && e.contains(slug), "{e}");
+        }
+        let mut with_people = listing(&["taylor"]);
+        assert!(with_people.check_against(&agent_git).is_ok());
+        with_people.people = vec!["Taylor".to_string()];
+        let e = with_people.check_against(&agent_git).unwrap_err();
+        assert!(e.contains("allowed_agents") && e.contains("taylor"), "{e}");
+        // The tools' own names stay allowed.
+        with_people.allowed_agents = vec!["cursor".to_string()];
+        with_people.people = vec!["Cursor Person".to_string()];
+        assert!(with_people.check_against(&agent_git).is_ok());
+        for bad in [
+            "",
+            "   ",
+            "李明",
+            "Ta\"ylor",
+            "a\\b",
+            "line\nbreak",
+            "x".repeat(65).as_str(),
+        ] {
+            let mut config = listing(&[]);
+            config.people = vec![bad.to_string()];
+            let e = config.check().unwrap_err();
+            assert!(e.contains("people"), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_human_set_in_a_file_is_only_what_the_file_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        assert_eq!(human_set_in_file(&file), (None, None));
+        std::fs::write(&file, "[identity]\nallowed_agents = []\n").unwrap();
+        assert_eq!(human_set_in_file(&file), (None, None));
+        std::fs::write(&file, "[human]\nname = \"Dana Example\"\n").unwrap();
+        assert_eq!(
+            human_set_in_file(&file),
+            (Some("Dana Example".to_string()), None)
+        );
     }
 
     #[test]

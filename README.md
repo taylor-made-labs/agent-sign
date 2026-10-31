@@ -161,13 +161,39 @@ The service gives a certificate only to agent names it allows:
   commits are refused with "agent identity refused: `my-bot-2` is not an
   allowed agent name".
 
-**Your own name is never allowed.** If `allowed_agents` lists your name
-(your whole name or any word of it, as a slug, or the part of your email
-before the `@`), the service refuses to start and says which entry to
-remove. Your name and email are git's `user.name` and `user.email`, unless
-`[human]` in `config.toml` sets them. Without this rule an agent could name
-itself after you and get a Good signature under your name, which is what
-per-agent identities exist to prevent.
+**A person's name is never allowed.** Without this rule an agent could
+name itself after you and get a Good signature under your name, which is
+what per-agent identities exist to prevent. These names are refused, as a
+whole or any word of them (as a slug), whatever `allowed_agents` says:
+
+- `root`, `admin` and `administrator`, with nothing configured;
+- your name and the part of your email before the `@`, from `[human]` in
+  `config.toml` (or git's `user.name` and `user.email` when `[human]`
+  doesn't set them; on a server whose agents set `user.name` themselves,
+  git names no person, so agent-sign never relies on it);
+- the people you list in `config.toml`, for anyone whose name agent-sign
+  can't know otherwise:
+
+  ```toml
+  [identity]
+  people = ["Taylor", "Dana Example"]
+  ```
+
+  `./scripts/install.sh --person Taylor` adds one (repeat it for more);
+  installing again with the same name leaves the file as it is;
+- the people's accounts on the machine: the login name and the words of
+  the full name of every account with a login shell and a person's user id
+  (1000 and up on Linux, 501 and up on macOS), except the account agent-sign
+  runs as. The service reads them once, when it starts, from the system's
+  account database.
+
+If `allowed_agents` lists one of the first three, the service refuses to
+start and says which entry to remove. The service also refuses each
+certificate for any of them it knows without git (everything above but
+git's names), accounts included ("agent identity refused:
+`taylor` is the login name of the account taylor on this machine ...").
+The built-in and widely used agents' names are the tools' own, and are
+never refused for matching a word of someone's name.
 
 `[identity]` is read only from your own `config.toml`: a repository's
 `.agent-sign.toml` can't set it.
@@ -250,6 +276,15 @@ under git's own names.
 
 ## What a signature proves
 
+**Today, on servers and Macs alike, an agent's name is claimed by a process
+in a shared account, not proven.** Every agent and agent-sign run in one OS
+account, so any process in it can claim to be any agent. Each certificate
+says so in its key id ("`<agent's name>` on `<host>`, claimed by a process in
+a shared account"), and so does `agent-sign doctor`. This is not an accepted
+gap: making the name proven, with the identity coming from the trusted
+program that started the agent or from your approval, and agent-sign running
+in an OS account of its own, is agent-sign's top-priority work in progress.
+
 A Good signature for `claude-code.1a2b3c4d@build-1.agents.local` proves
 that **agent-sign on that machine, or something running in the same OS
 account as agent-sign, signed that commit for that agent name**, with a
@@ -268,18 +303,25 @@ today and how most servers are set up, a misbehaving agent could:
   allowed-signers file, or replace agent-sign's programs or settings, so
   that signatures it made itself verify on that machine.
 
+Agents' names are labels the agents give themselves. `cursor`, `aider` or
+`my-bot-2` in a signature means a process asked for that name, not that
+Cursor, Aider or your bot made the commit: the widely used names are
+allowed by default only so their users need no setting.
+
 On Linux, other programs of the same account can't read agent-sign's
 memory, so an agent can't copy the authority or a session's key out of the
-running service. (The administrator, root, still can. On macOS, what
+running service. (The administrator, root, still can.) On macOS, what
 another program of your account can read is up to macOS: agent-sign adds no
-protection of its own there.)
+protection of its own there, and its service doesn't use the hardened
+runtime yet, so a debugger that macOS lets attach can read it.
 
-**Planned, not available yet:** running agent-sign in an OS account of its
+**In progress, top priority:** running agent-sign in an OS account of its
 own, which agents can't touch, on macOS and Linux alike, as an option beside
-today's zero-setup default. A signature would then prove that agent-sign
-itself signed it, under the rules you set. Agents that share one account
-could still claim each other's names; telling them apart needs each agent
-isolated from the others.
+today's zero-setup default, with each agent's identity taken from the
+trusted program that started it or from your approval. A signature would
+then prove that agent-sign itself signed it, for an agent it can tell
+apart, under the rules you set. Until each agent is also isolated from the
+others, agents sharing one account could still claim each other's names.
 
 ## What it protects against, and what it doesn't
 
@@ -296,8 +338,9 @@ It does:
   signature that git reports as Good for that principal only under the
   trust lines
 - certify only [allowed agent names](#allowed-agent-names), never one
-  matching your own name, and on a [named machine](#naming-the-machine)
-  only that machine's agents
+  matching a person's name (reserved names, `[human]`, `[identity] people`,
+  and the people's accounts on the machine), and on a
+  [named machine](#naming-the-machine) only that machine's agents
 - refuse to sign a commit whose committer date lies outside its signing
   certificate's validity
 - let a repository's `.agent-sign.toml` only tighten the rules (add
@@ -316,7 +359,11 @@ It does:
 - refuse agent commits on protected branches (`main` and `master` by
   default, compared without case, so `MAIN` too), checked on every commit,
   every git run that makes commits, and every signature (an agent's merge
-  on `main` makes no commit)
+  on `main` makes no commit). With that protection off (`allow_main_branch`
+  or `agent-signd --allow-main`; off by default), a lease for `main` or
+  `master` itself ends only once its new commits reach `origin/main` as
+  last fetched (or another of `main`, `master` and `origin/master`), or by
+  the idle backstop or a revoke
 - stop runaway commit loops (and oversized diffs, if you set a size limit), and block edits to CI
   workflows and key files
 - fail closed: for a commit through the wrapper, if the service is down or
@@ -338,7 +385,9 @@ It does not, yet:
   [What a signature proves](#what-a-signature-proves)). None of these
   reaches your email: the trust lines only cover agents' names
 - on macOS, stop another program of your account from reading the service's
-  memory with a debugger, where macOS allows it
+  memory with a debugger, where macOS allows it (no hardened runtime yet)
+- tell whether an agent's name, such as `cursor`, is true: names are labels
+  the agents give themselves
 - apply its rules to a commit that turns signing off (`--no-gpg-sign`, or
   `commit.gpgsign = false` for that command or repository): it goes to
   plain git unsigned, as calling the real git directly would, and may land
@@ -382,10 +431,12 @@ These are the next steps; see [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST
 
 This is planned, not built.
 
-- **agent-sign in its own account.** An option to run agent-sign as an OS
-  account of its own that agents can't touch, on macOS and Linux (see
-  [What a signature proves](#what-a-signature-proves)). The zero-setup
-  default stays as it is.
+- **agent-sign in its own account (top priority, in progress).** An option
+  to run agent-sign as an OS account of its own that agents can't touch, on
+  macOS and Linux, with each agent's identity from the trusted program that
+  started it or from your approval, so an agent's name is proven rather than
+  claimed (see [What a signature proves](#what-a-signature-proves)). The
+  zero-setup default stays as it is.
 - **The authority in a vault.** Certificates are made through a small
   interface (`CertificateIssuer`). Today its only implementation keeps the
   authority in the service's memory. The next is OpenBao's SSH engine, as
@@ -541,6 +592,12 @@ command instead. Restart each unit when no agent it started is mid-task:
 systemctl --user restart my-agent-runner.service
 ```
 
+A unit that sets its own `PATH` gets a warning first, since the drop-in
+replaces it. A unit that sets `PATH` in an environment file
+(`EnvironmentFile=`) gets a stronger one: systemd lets such a file override
+the drop-in, so its agents wouldn't get the wrapper at all until you put
+`~/.agent-sign/bin` first on `PATH` in that file (or take `PATH` out of it).
+
 This covers your own user units, not system-wide ones.
 `./scripts/uninstall.sh` removes the drop-ins agent-sign wrote and leaves
 any of your own beside them.
@@ -641,6 +698,14 @@ over. Changes to know about:
   widely used names do, plus those in `[identity] allowed_agents`
   ([Allowed agent names](#allowed-agent-names)); add any other name you use
   there and restart the service.
+- **People's names, without git.** `root`, `admin` and `administrator`,
+  the names in the new `[identity] people` (`install.sh --person`), and the
+  people's accounts on the machine are never agents' names, whatever
+  `allowed_agents` says ([Allowed agent names](#allowed-agent-names)). A
+  config whose `allowed_agents` lists one of the configured names no longer
+  starts the service.
+- **Certificates say the name was claimed.** Their key id is now
+  "`<name>` on `<host>`, claimed by a process in a shared account".
 - **An optional machine name.** `[identity] machine` scopes agents' names
   and trust lines to one machine. Nothing changes without it; read
   [Naming the machine](#naming-the-machine) before setting it on a machine

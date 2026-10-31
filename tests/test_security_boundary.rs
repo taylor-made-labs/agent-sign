@@ -1,6 +1,10 @@
 //! Implementation-owner real-object regressions for the 29 October security review.
 //! Every process uses a temporary home, empty inherited environment and test
 //! identities; no installed signer, real key or user service is contacted.
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -93,6 +97,7 @@ impl World {
         fs::write(home.join(".agent-sign/config.toml"), settings).unwrap();
         let socket = home.join("service.sock");
         let service = isolated(Path::new(env!("CARGO_BIN_EXE_agent-signd")), &home)
+            .die_with_parent()
             .arg("--socket")
             .arg(&socket)
             .stdout(Stdio::null())

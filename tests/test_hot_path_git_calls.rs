@@ -27,6 +27,10 @@
 //! The agent is Claude Code (`CLAUDECODE=1`), a built-in tool slug, so these
 //! tests keep working when only listed agent names are allowed (plan check 6).
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -149,6 +153,7 @@ impl Service {
         // No --auto-approve: approval = "none" is the default and grants
         // leases without asking, which is the case that matters here.
         let child = Command::new(env!("CARGO_BIN_EXE_agent-signd"))
+            .die_with_parent()
             .arg("--socket")
             .arg(&socket)
             .env("HOME", dir.path())

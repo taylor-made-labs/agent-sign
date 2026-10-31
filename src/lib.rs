@@ -16,6 +16,7 @@ compile_error!(
     "the `test-authenticator` feature is for debug test builds only: run `cargo test` without --release"
 );
 
+pub mod accounts;
 pub mod agents_ca;
 pub mod approval;
 pub mod attribution;

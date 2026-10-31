@@ -8,6 +8,10 @@
 //! service cancelled one that was still open, so a test can tell whether the
 //! service closed it.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -54,6 +58,7 @@ fn start() -> Service {
 
     let socket = home.join("s.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_agent-signd"))
+        .die_with_parent()
         .arg("--socket")
         .arg(&socket)
         .env("HOME", &home)

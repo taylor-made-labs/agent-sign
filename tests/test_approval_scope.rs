@@ -11,6 +11,10 @@
 //! protected whatever the scope. The service tests use a stand-in owner that
 //! records each reason it was shown, so no real prompt can appear.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -274,6 +278,7 @@ fn start_service(home: &Path, owner: &str, extra_config: &str) -> Service {
     .unwrap();
     let socket = home.join("svc.sock");
     let child = Command::new(env!("CARGO_BIN_EXE_agent-signd"))
+        .die_with_parent()
         .arg("--socket")
         .arg(&socket)
         .env("HOME", home)

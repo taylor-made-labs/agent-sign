@@ -404,6 +404,21 @@ impl AgentsCa {
     }
 }
 
+/// What a certificate's key id says about it: whose name, on which host,
+/// and how that name was established. Today every agent and agent-sign run
+/// in one account, so any process in it can claim any agent's session, and
+/// the name is "claimed by a process in a shared account", not proven
+/// (security review fix round, 31 Oct 2026). Proving it, from the trusted
+/// launcher or an approval with agent-sign in its own account, is agent-sign's
+/// top-priority work in progress; the key id will say so when it does.
+pub fn key_id(principal: &str, host: &str) -> String {
+    format!("{principal} on {host}, {CLAIMED}")
+}
+
+/// How an agent's name is established today (see [`key_id`]); `agent-sign
+/// doctor` says it in the same words.
+pub const CLAIMED: &str = "claimed by a process in a shared account";
+
 impl CertificateIssuer for AgentsCa {
     fn public_key_openssh(&self) -> String {
         let signing = SigningKey::from_bytes(&self.seed);
@@ -411,7 +426,8 @@ impl CertificateIssuer for AgentsCa {
     }
 
     /// A user certificate for `subject`, naming `principal` only: key id
-    /// "<principal> on <host>", valid from [`CERT_BACKDATE_SECS`] before `now`
+    /// [`key_id`] ("<principal> on <host>, claimed by a process in a shared
+    /// account"), valid from [`CERT_BACKDATE_SECS`] before `now`
     /// for [`CERT_LIFETIME_SECS`] after it, no critical options, no
     /// extensions, a random serial and nonce.
     fn issue(
@@ -433,7 +449,7 @@ impl CertificateIssuer for AgentsCa {
         builder
             .serial(OsRng.next_u64())
             .map_err(ssh_err)?
-            .key_id(format!("{principal} on {}", self.host))
+            .key_id(key_id(principal, &self.host))
             .map_err(ssh_err)?
             .cert_type(CertType::User)
             .map_err(ssh_err)?
@@ -634,7 +650,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(cert.valid_principals(), ["codex.12345678@agents.local"]);
-        assert_eq!(cert.key_id(), "codex.12345678@agents.local on test-host");
+        // Requirement change (security review fix round, 31 Oct 2026): the
+        // key id says the name was claimed, not proven; it was
+        // "codex.12345678@agents.local on test-host".
+        assert_eq!(
+            cert.key_id(),
+            "codex.12345678@agents.local on test-host, claimed by a process in a shared account"
+        );
         assert_eq!(cert.valid_after(), 1_000_000 - CERT_BACKDATE_SECS);
         assert_eq!(cert.valid_before(), 1_000_000 + CERT_LIFETIME_SECS);
         assert_eq!(cert.cert_type(), CertType::User);

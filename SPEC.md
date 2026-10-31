@@ -346,7 +346,8 @@ the signature it gets back to `<file>.sig`. It never reads a key.
 - Holds each agent session's signing key in memory only, never on disk,
   one per principal, each with an OpenSSH user certificate from the
   authority: principal the agent's principal, key id "<principal> on
-  <hostname>", valid from 5 minutes ago to 12 hours ahead, no critical
+  <hostname>, claimed by a process in a shared account" (the name is
+  claimed, not proven, while agents and agent-sign share one account), valid from 5 minutes ago to 12 hours ahead, no critical
   options or extensions, random serial and nonce; replaced shortly before
   it ends. A restart gives each session a new key and certificate, which
   verify the same way. A session key unused for 12 hours is dropped, and at

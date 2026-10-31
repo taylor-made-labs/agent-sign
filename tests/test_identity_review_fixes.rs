@@ -34,6 +34,10 @@
 //! directory. The person's signer is a fake that logs one line per call and
 //! exits 1. Every wrapper run, and every service start, is bounded in time.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, Write};
@@ -287,6 +291,7 @@ impl World {
     fn service_command(&self, args: &[&str]) -> Command {
         let log = fs::File::create(self.home.join("service.log")).unwrap();
         let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-signd")));
+        cmd.die_with_parent();
         cmd.arg("--socket")
             .arg(&self.socket)
             .args(args)

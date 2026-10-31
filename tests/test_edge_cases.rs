@@ -8,6 +8,10 @@
 //! existing at all after a refusal: the wrapper never falls through to the
 //! person's own git and signing.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -111,6 +115,7 @@ impl Setup {
 
     fn start_service(&mut self, auto_approve: bool) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_agent-signd"));
+        cmd.die_with_parent();
         cmd.arg("--socket")
             .arg(&self.socket)
             .env("HOME", &self.home)
@@ -705,6 +710,7 @@ fn an_unreadable_backstop_stops_the_service_instead_of_dropping_it() {
     )
     .unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_agent-signd"))
+        .die_with_parent()
         .arg("--socket")
         .arg(dir.path().join("s.sock"))
         .env("HOME", dir.path())

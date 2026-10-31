@@ -21,6 +21,21 @@
 //!   built-in ones ([`IdentityPolicy`]). Before, any well-formed name got a
 //!   certificate, so an agent could name itself after the person (`taylor`)
 //!   and get a Good signature under that name.
+//! - `people`: people's names, never certified as agents' names whatever
+//!   `allowed_agents` says (see "People's names" below).
+//!
+//! People's names (security review fix round, 31 Oct 2026, finding M2). A
+//! name listed in `allowed_agents` is still never certified when it is a
+//! person's: [`RESERVED_PERSON_NAMES`] (`root`, `admin`, `administrator`,
+//! with nothing configured); the `[human]` name, any word of it, or its
+//! email's local part; any name in `[identity] people`, or any word of one;
+//! and, in the service, the login and full-name words of each person's
+//! account on the machine ([`crate::accounts`]). Before, the only person's
+//! name the deny-list knew was the one git's `user.name` gave, and on a
+//! server whose agents set `user.name` themselves git names no person at
+//! all, so `allowed_agents = ["taylor"]` signed. None of these names comes
+//! from git now; [`IdentityPolicy::check`] holds them, so the service
+//! refuses at token issue whatever any client does.
 //!
 //! These are claims made by processes running as the same user as the
 //! person: attribution, not a security boundary, until agents run under
@@ -111,9 +126,92 @@ pub const WIDELY_USED_AGENT_SLUGS: &[&str] = &[
     "windsurf",
 ];
 
-/// Which identities the service certifies: the machine's domain, and the
-/// agent names allowed in it. Built from the user's own config by the
-/// service (which is authoritative) and the git wrapper.
+/// Names that are never an agent's, on any machine and with nothing
+/// configured: the usual names of an administrator's account. A Good
+/// signature under `root.1a2b3c4d@agents.local` would read as the machine's
+/// administrator, not an agent.
+pub const RESERVED_PERSON_NAMES: &[&str] = &["root", "admin", "administrator"];
+
+/// The agent names a person's `name` could pass for: the slug of the whole
+/// name and each word of it ("Dana Example" gives `dana-example`, `dana` and
+/// `example`). Only ASCII letters and digits make up a slug, so a name with
+/// none of them gives nothing (it can never be an agent's name), never the
+/// `agent` that [`slug_of`] falls back to.
+pub fn person_name_slugs(name: &str) -> Vec<String> {
+    if !name.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return Vec::new();
+    }
+    let full = slug_of(name);
+    let mut slugs: Vec<String> = full.split('-').map(str::to_string).collect();
+    if !slugs.contains(&full) {
+        slugs.push(full);
+    }
+    slugs
+}
+
+/// A name the service never certifies as an agent's, because it is a
+/// person's, and where agent-sign learned it (said in the refusal, so the
+/// user knows which setting or account decides it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersonName {
+    /// The slug an agent would have to use: one of [`person_name_slugs`].
+    pub slug: String,
+    /// Where it came from, in words: "the account taylor on this machine".
+    pub source: String,
+}
+
+impl PersonName {
+    /// Every [`person_name_slugs`] of `name`, each from `source`.
+    pub fn all_of(name: &str, source: &str) -> Vec<PersonName> {
+        person_name_slugs(name)
+            .into_iter()
+            .map(|slug| PersonName {
+                slug,
+                source: source.to_string(),
+            })
+            .collect()
+    }
+
+    /// [`RESERVED_PERSON_NAMES`], as the deny-list holds them.
+    pub fn reserved() -> Vec<PersonName> {
+        RESERVED_PERSON_NAMES
+            .iter()
+            .map(|slug| PersonName {
+                slug: slug.to_string(),
+                source: "a reserved name (root, admin and administrator are never agents' names)"
+                    .to_string(),
+            })
+            .collect()
+    }
+
+    /// The names a configured `[human]` gives: its name's slugs and its
+    /// email's local part. Only for a `[human]` the user's config sets
+    /// itself, never git's `user.name` (see the module header).
+    pub fn of_human(name: Option<&str>, email: Option<&str>) -> Vec<PersonName> {
+        let mut out = Vec::new();
+        if let Some(name) = name {
+            out.extend(Self::all_of(
+                name,
+                &format!("the person's name ([human] name = {name:?})"),
+            ));
+        }
+        if let Some((local, _)) = email.and_then(|e| e.split_once('@')) {
+            out.extend(Self::all_of(
+                local,
+                &format!(
+                    "the person's email ([human] email = {:?})",
+                    email.unwrap_or("")
+                ),
+            ));
+        }
+        out
+    }
+}
+
+/// Which identities the service certifies: the machine's domain, the agent
+/// names allowed in it, and the people's names never allowed. Built from the
+/// user's own config by the service (which is authoritative, and adds the
+/// machine's people's accounts) and the git wrapper.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IdentityPolicy {
     /// [`agents_domain`] for the configured machine.
@@ -121,40 +219,68 @@ pub struct IdentityPolicy {
     /// `[identity] allowed_agents`: slugs allowed besides
     /// [`BUILT_IN_AGENT_SLUGS`] and [`WIDELY_USED_AGENT_SLUGS`].
     pub allowed_agents: Vec<String>,
+    /// People's names: never certified, whatever `allowed_agents` says.
+    /// Always holds [`RESERVED_PERSON_NAMES`]. The built-in and widely used
+    /// agents' names are the tools' own and are never refused for being a
+    /// word of someone's name (a person named Cline doesn't lose the `cline`
+    /// agent).
+    pub persons: Vec<PersonName>,
 }
 
 impl Default for IdentityPolicy {
     /// No machine and nothing listed: `@agents.local`, built-in and widely
-    /// used agents only.
+    /// used agents only, and the reserved names refused.
     fn default() -> Self {
         Self {
             domain: AGENTS_DOMAIN.to_string(),
             allowed_agents: Vec::new(),
+            persons: PersonName::reserved(),
         }
     }
 }
 
 impl IdentityPolicy {
-    /// The policy for a machine (already checked) and a list of allowed slugs.
+    /// The policy for a machine (already checked) and a list of allowed slugs,
+    /// refusing the reserved names.
     pub fn new(machine: Option<&str>, allowed_agents: &[String]) -> Self {
         Self {
             domain: agents_domain(machine),
             allowed_agents: allowed_agents.to_vec(),
+            persons: PersonName::reserved(),
         }
+    }
+
+    /// This policy, also refusing `more` people's names.
+    pub fn with_persons(mut self, more: impl IntoIterator<Item = PersonName>) -> Self {
+        for person in more {
+            if !self.persons.iter().any(|p| p.slug == person.slug) {
+                self.persons.push(person);
+            }
+        }
+        self
     }
 
     /// Whether `slug` is an agent name this policy certifies.
     pub fn allows_slug(&self, slug: &str) -> bool {
-        BUILT_IN_AGENT_SLUGS.contains(&slug)
-            || WIDELY_USED_AGENT_SLUGS.contains(&slug)
-            || self.allowed_agents.iter().any(|a| a == slug)
+        Self::is_tools_own(slug)
+            || (self.allowed_agents.iter().any(|a| a == slug) && self.person(slug).is_none())
+    }
+
+    /// The built-in and widely used agents' names: always certified.
+    fn is_tools_own(slug: &str) -> bool {
+        BUILT_IN_AGENT_SLUGS.contains(&slug) || WIDELY_USED_AGENT_SLUGS.contains(&slug)
+    }
+
+    /// The person's name `slug` is, if it is one.
+    pub fn person(&self, slug: &str) -> Option<&PersonName> {
+        self.persons.iter().find(|p| p.slug == slug)
     }
 
     /// Whether the service may certify `identity`: its principal is in this
     /// machine's domain (not another machine's, and not plain
     /// `@agents.local` once a machine is named), it is well formed
-    /// ([`AgentIdentity::check_in`]), and its slug is allowed. Each refusal
-    /// says which setting decides it.
+    /// ([`AgentIdentity::check_in`]), its slug is allowed, and it is no
+    /// person's name. Each refusal says which setting decides it.
     pub fn check(&self, identity: &AgentIdentity) -> Result<(), String> {
         let domain = identity
             .principal
@@ -170,6 +296,17 @@ impl IdentityPolicy {
             ));
         }
         identity.check_in(&self.domain)?;
+        if !Self::is_tools_own(&identity.slug)
+            && let Some(person) = self.person(&identity.slug)
+        {
+            return Err(format!(
+                "agent identity refused: `{}` is {}, and agent-sign never certifies an agent \
+                 under a person's name, whatever allowed_agents says. Give the agent another \
+                 name (and take \"{}\" out of allowed_agents in ~/.agent-sign/config.toml if \
+                 it is there)",
+                identity.slug, person.source, identity.slug
+            ));
+        }
         if !self.allows_slug(&identity.slug) {
             return Err(format!(
                 "agent identity refused: `{}` is not an allowed agent name, so agent-sign won't \
@@ -735,6 +872,59 @@ mod identity_tests {
                 .is_ok()
         );
         assert!(plain.check(&here("codex")).is_err());
+    }
+
+    /// M2 (security review fix round, 31 Oct 2026): people's names are
+    /// refused at the policy, whatever allowed_agents lists, with nothing
+    /// from git; the tools' own names never are.
+    #[test]
+    fn peoples_names_are_never_certified_whatever_allowed_agents_says() {
+        let listed: Vec<String> = [
+            "root",
+            "admin",
+            "administrator",
+            "taylor",
+            "dana",
+            "my-bot-2",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let id = |slug: &str| AgentIdentity::new(slug, "N", Some("s"));
+        let plain = IdentityPolicy::new(None, &listed);
+        for reserved in RESERVED_PERSON_NAMES {
+            let e = plain.check(&id(reserved)).unwrap_err();
+            assert!(e.contains("allowed_agents") && e.contains(reserved), "{e}");
+        }
+        assert!(plain.check(&id("taylor")).is_ok());
+        assert!(plain.check(&id("my-bot-2")).is_ok());
+
+        let people = plain
+            .clone()
+            .with_persons(PersonName::all_of("Taylor", "a person's name"))
+            .with_persons(PersonName::of_human(
+                Some("Dana Example"),
+                Some("dee@x.org"),
+            ));
+        for refused in ["taylor", "dana"] {
+            let e = people.check(&id(refused)).unwrap_err();
+            assert!(e.contains("allowed_agents") && e.contains(refused), "{e}");
+        }
+        assert!(people.check(&id("my-bot-2")).is_ok());
+        // A tool's own name stays certified even when it is a word of a name.
+        let cline = people.with_persons(PersonName::all_of("Patsy Cline", "a person's name"));
+        assert!(cline.check(&id("cline")).is_ok());
+        assert!(cline.check(&id("claude-code")).is_ok());
+    }
+
+    #[test]
+    fn a_persons_name_gives_its_slug_and_words_and_nothing_without_letters() {
+        assert_eq!(
+            person_name_slugs("Dana Example"),
+            ["dana", "example", "dana-example"]
+        );
+        assert_eq!(person_name_slugs("Taylor"), ["taylor"]);
+        assert!(person_name_slugs("李明").is_empty());
     }
 
     #[test]

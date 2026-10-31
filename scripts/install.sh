@@ -34,6 +34,10 @@ set -euo pipefail
 #                                                names become <agent>.<session>@<name>.agents.local
 #                                                ([identity] machine in config.toml, written before
 #                                                the service starts)
+#   --person <name>                              a person's name, such as "Taylor" (repeatable): no
+#                                                agent is ever certified under it or any word of it
+#                                                ([identity] people in config.toml). The people with
+#                                                accounts on the machine are refused without it
 #   --launcher-unit <unit>                       Linux: a systemd user service that starts agents
 #                                                (repeatable). A drop-in puts ~/.agent-sign/bin
 #                                                first on its PATH. The installer never restarts
@@ -50,6 +54,20 @@ set -euo pipefail
 # (*@<name>.agents.local), where OpenSSH's '*' would match across '@' and '.'.
 is_valid_machine_label() {
     [ "${#1}" -ge 1 ] && [ "${#1}" -le 63 ] && [[ "$1" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]]
+}
+
+# A person's name for --person, by the same rule as the service
+# (check_person_name in src/config.rs): 1 to 64 characters (counted as bytes
+# outside a UTF-8 locale, so a long non-ASCII name may be refused here
+# though the service would take it), at least one letter a-z or digit, and
+# no quotes, backslashes or control characters, so it goes into config.toml
+# as it is.
+is_valid_person_name() {
+    local name="$1"
+    [ -n "${name//[[:space:]]/}" ] && [ "${#name}" -le 64 ] || return 1
+    [[ "$name" =~ [A-Za-z0-9] ]] || return 1
+    case "$name" in *'"'* | *'\'*) return 1 ;; esac
+    ! [[ "$name" =~ [[:cntrl:]] ]]
 }
 
 # A systemd user service name given to --launcher-unit ("foo" means
@@ -135,8 +153,17 @@ render_launch_agent_plist() {
     ' "$1"
 }
 
+# Sourced with AGENT_SIGN_INSTALL_FUNCTIONS_ONLY=1 (by a test): stop here,
+# quietly, with the helpers above defined. Executed with it, the variable is
+# a mistake, and exiting 0 would let an automated deploy take a run that
+# installed nothing for an install (security review fix round, 31 Oct 2026,
+# L4): say so and fail.
 if [ "${AGENT_SIGN_INSTALL_FUNCTIONS_ONLY:-}" = 1 ]; then
-    return 0 2>/dev/null || exit 0
+    if (return 0 2>/dev/null); then
+        return 0
+    fi
+    echo "install.sh: AGENT_SIGN_INSTALL_FUNCTIONS_ONLY=1 is only for sourcing the installer's helper functions (in tests), so nothing was installed. Run the installer without it to install." >&2
+    exit 2
 fi
 
 STATE_DIR="$HOME/.agent-sign"
@@ -184,9 +211,27 @@ RELEASE_ARCHIVE=""
 EXPECTED_SHA256=""
 ASSUME_YES=false
 MACHINE=""
+PEOPLE=()
 LAUNCHER_UNITS=()
 while [ $# -gt 0 ]; do
     case "$1" in
+        --person)
+            # Checked here, before anything changes.
+            if [ $# -lt 2 ] || [ -z "$2" ]; then
+                echo "--person needs a person's name, such as --person Taylor or --person \"Dana Example\". Nothing was changed." >&2
+                exit 2
+            fi
+            if ! is_valid_person_name "$2"; then
+                printf '%s\n' "--person \"$2\" isn't a person's name agent-sign can use: 1 to 64 characters, with at least one letter a-z or digit, and no quotes, backslashes or control characters. Nothing was changed." >&2
+                exit 2
+            fi
+            SEEN=false
+            for person in ${PEOPLE[@]+"${PEOPLE[@]}"}; do
+                if [ "$person" = "$2" ]; then SEEN=true; fi
+            done
+            [ "$SEEN" = true ] || PEOPLE+=("$2")
+            shift 2
+            ;;
         --machine)
             # Checked here, before anything changes.
             if [ $# -lt 2 ] || [ -z "$2" ]; then
@@ -355,6 +400,10 @@ if [ -t 0 ] && [ "$ASSUME_YES" = false ]; then
         echo "  • name this machine \"$MACHINE\" ([identity] machine in ~/.agent-sign/config.toml):"
         echo "    agents' names become <agent>.<session>@$MACHINE.agents.local"
     fi
+    for person in ${PEOPLE[@]+"${PEOPLE[@]}"}; do
+        echo "  • never certify an agent under the name \"$person\" or any word of it"
+        echo "    ([identity] people in ~/.agent-sign/config.toml)"
+    done
     for unit in ${LAUNCHER_UNITS[@]+"${LAUNCHER_UNITS[@]}"}; do
         echo "  • put ~/.agent-sign/bin first on PATH for $unit, the agents it starts, with a"
         echo "    drop-in (~/.config/systemd/user/$unit.d/agent-sign.conf); it takes effect when"
@@ -549,6 +598,66 @@ set_machine() {
     rm -f "$CONFIG_FILE.new"
 }
 
+# The `people = [...]` line in config.toml's [identity] section, if there is
+# one.
+people_line_in_config() {
+    [ -f "$1" ] || return 0
+    awk '
+        /^[[:space:]]*\[/ { inside = ($0 ~ /^[[:space:]]*\[identity\][[:space:]]*(#.*)?$/); next }
+        inside && /^[[:space:]]*people[[:space:]]*=/ { print; exit }
+    ' "$1"
+}
+
+# Adds each name in PEOPLE (already checked by is_valid_person_name, so it
+# needs no escaping) to [identity] people in config.toml, once: a name
+# already listed is left as it is, and a file that already lists them all
+# isn't touched. The list is kept on one line, people = ["A", "B"]; one
+# written over several lines by hand is left alone, with a message, since
+# rewriting it could lose what's in it.
+set_people() {
+    local line inner person
+    line="$(people_line_in_config "$CONFIG_FILE")"
+    inner=""
+    if [ -n "$line" ]; then
+        if ! [[ "$line" =~ ^[[:space:]]*people[[:space:]]*=[[:space:]]*\[(.*)\][[:space:]]*$ ]]; then
+            err "[identity] people in $CONFIG_FILE isn't written on one line as people = [\"...\"] with nothing after it, so the installer left it alone: add ${PEOPLE[*]} to it yourself"
+            exit 1
+        fi
+        inner="${BASH_REMATCH[1]}"
+    fi
+    local added=0
+    for person in "${PEOPLE[@]}"; do
+        case "$inner" in
+            *"\"$person\""*)
+                ok "\"$person\" is already in [identity] people: no agent is certified under that name"
+                continue
+                ;;
+        esac
+        ok "No agent will be certified under the name \"$person\" or any word of it ([identity] people)"
+        if [ -n "${inner//[[:space:]]/}" ]; then
+            inner="$inner, \"$person\""
+        else
+            inner="\"$person\""
+        fi
+        added=$((added + 1))
+    done
+    [ "$added" -gt 0 ] || return 0
+    PEOPLE_LINE="people = [$inner]" awk '
+        BEGIN { line = ENVIRON["PEOPLE_LINE"]; done = 0 }
+        /^[[:space:]]*\[/ {
+            inside = ($0 ~ /^[[:space:]]*\[identity\][[:space:]]*(#.*)?$/)
+            print
+            if (inside && !done) { print line; done = 1 }
+            next
+        }
+        inside && /^[[:space:]]*people[[:space:]]*=/ { next }
+        { print }
+        END { if (!done) { print ""; print "[identity]"; print line } }
+    ' "$CONFIG_FILE" > "$CONFIG_FILE.new"
+    cat "$CONFIG_FILE.new" > "$CONFIG_FILE"
+    rm -f "$CONFIG_FILE.new"
+}
+
 # ─── Step 5: Generate config ────────────────────────────────────────────────
 step "Generating configuration"
 
@@ -634,7 +743,12 @@ name = "Agent"
 email = "agent@local.internal"
 
 [human]
-# Auto-detected from your git config. Override here if needed.
+# Your name and email. No agent is ever certified under your name, any word
+# of it, or your email's local part. Left unset, they're taken from git's
+# user.name and user.email, which on a machine whose agents set user.name
+# themselves name no person. Either way, the names listed as people in the
+# identity section (install.sh --person), the people's accounts on this
+# machine, and root, admin and administrator are never agents' names.
 # name = "$HUMAN_NAME"
 # email = "$HUMAN_EMAIL"
 
@@ -674,6 +788,12 @@ if [ -n "$MACHINE" ]; then
     else
         ok "This machine is named \"$MACHINE\": agents sign as <agent>.<session>@$MACHINE.agents.local"
     fi
+fi
+
+# People's names (--person), in place before the service starts below, so
+# no agent ever gets one.
+if [ ${#PEOPLE[@]} -gt 0 ]; then
+    set_people
 fi
 
 # ─── Step 5b: Route your own signing through agent-sign ─────────────────────
@@ -852,7 +972,7 @@ LAUNCHER_DROP_IN_MARK="# agent-sign: written by agent-sign's installer; scripts/
 LAUNCHER_FAILURES=0
 write_launcher_drop_ins() {
     [ ${#LAUNCHER_UNITS[@]} -gt 0 ] || return 0
-    local manager_path path_value unit dir file own_path
+    local manager_path path_value unit dir file own_path env_file file_path
     manager_path="$(systemctl --user show-environment 2>/dev/null | sed -n 's/^PATH=//p' | head -1 || true)"
     manager_path="$(path_without_agent_sign "$manager_path")"
     if [ -z "$manager_path" ]; then
@@ -886,6 +1006,20 @@ write_launcher_drop_ins() {
         if [ -n "$own_path" ]; then
             warn "$unit sets its own PATH ($own_path); the drop-in replaces it with $path_value. Check that before restarting $unit."
         fi
+        # A PATH set in one of the unit's environment files (EnvironmentFile=)
+        # is worse: systemd lets those files override every Environment=
+        # line, the drop-in's included, so the agents it starts wouldn't get
+        # agent-sign's git at all (security review fix round, 31 Oct 2026,
+        # L5). Only files this account can read are looked at.
+        while IFS= read -r env_file; do
+            env_file="${env_file% (ignore_errors=*}"
+            env_file="${env_file#-}"
+            [ -n "$env_file" ] && [ -r "$env_file" ] || continue
+            file_path="$(sed -n -E 's/^[[:space:]]*(export[[:space:]]+)?PATH[[:space:]]*=[[:space:]]*//p' "$env_file" | tail -1 | sed -E "s/^[\"']//; s/[\"'][[:space:]]*$//" || true)"
+            if [ -n "$file_path" ]; then
+                warn "$unit sets PATH in its environment file $env_file ($file_path), and systemd lets that file override the drop-in's Environment=PATH, so the agents $unit starts won't get agent-sign's git. Put $INSTALL_DIR first on PATH in $env_file (or take PATH out of it) before restarting $unit."
+            fi
+        done < <(systemctl --user show -p EnvironmentFiles --value "$unit" 2>/dev/null || true)
         mkdir -p "$dir"
         {
             echo "$LAUNCHER_DROP_IN_MARK"

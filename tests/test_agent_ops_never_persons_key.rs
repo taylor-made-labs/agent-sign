@@ -22,6 +22,10 @@
 //! Only the binaries cargo built for this test are run, never the installed
 //! ones, and never the person's own service socket.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -208,6 +212,7 @@ impl World {
         let log = fs::File::create(self.home.join("service.log")).unwrap();
         let child = self
             .cmd(Path::new(env!("CARGO_BIN_EXE_agent-signd")))
+            .die_with_parent()
             .arg("--socket")
             .arg(&self.socket)
             .arg("--auto-approve")

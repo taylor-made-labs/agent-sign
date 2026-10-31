@@ -19,6 +19,10 @@
 //! with the wrapper's mark beside the token (an older wrapper's token with
 //! no identity is refused). All runs use a temporary home and socket.
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -72,6 +76,7 @@ impl Drop for Service {
 /// Starts `agent-signd` on `socket`, in `home`.
 fn start_service(home: &Path, socket: &Path) -> Service {
     let child = Command::new(env!("CARGO_BIN_EXE_agent-signd"))
+        .die_with_parent()
         .arg("--socket")
         .arg(socket)
         .arg("--auto-approve")
