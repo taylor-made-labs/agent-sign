@@ -1,0 +1,15 @@
+# gitleaks configuration for agent-sign.
+#
+# Everything gitleaks finds by default still applies. The one exception is narrow: its generic-api-key rule matches
+# high-entropy strings, and test-vectors/ is made of SHA-256 digests, hash-chain values and signatures by design
+# (shared test examples and indexes of real records by hash). Those are not credentials. No private key, seed or
+# token is stored there; agent-sign's own history scan (scripts/release/scan-history-secrets.py) still reads
+# every file in test-vectors/ with its stricter rules, and allows its hex-64 matches one file at a time by blob hash.
+# Every other rule (private keys, provider tokens, ...) still applies to test-vectors/.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SHA-256 digests and signatures in the shared test examples (test-vectors/), generic-api-key only"
+targetRules = ["generic-api-key"]
+paths = ['''^test-vectors/''']
