@@ -36,7 +36,7 @@ It looks for what code does, not what it is called: signing and checking primiti
 encoders (a sorted-keys emitter, `sort_keys=True`, a function named canonical...), key-trust rules (first key wins, trust
 lists, registries). A file it finds that is not in the baseline is **NEW** and fails the run (exit 2). The self-test
 renames a piece's file and function and checks it is still found, and adds new signers in TypeScript, Python and shell,
-a new encoder under a new name, and production code reaching into a test folder. **15 of 15 pass**, on every run since the change below.
+a new encoder under a new name, and production code reaching into a test folder. It also checks that the script fails closed: an empty baseline, one with no `@repo`, no `@piece` (while code still matches) or no numeric `@expect`, a blank or glob repo name, or a listed repo that was not scanned, all exit 2 and never read as "0 pieces". **27 of 27 pass.**
 A git failure stops the run (exit 2) rather than reading as "nothing found". One earlier run of the self-test, before
 that change, gave a short count that I could not reproduce in the runs after it; the change makes that kind of failure loud.
 
@@ -73,7 +73,8 @@ Probes P9 to P11 do not touch the checker. A key enrolled for Taylor by anything
    approach), `chat-app/src/identity/{passkey,signing}.ts` (the browser's side: it makes the signatures), and
    `flow-commitments/src/store.ts` (a sorted-keys encoder). The Mac run flagged 10 files in all. Whether they belong in the
    plan is the plan owner's call.
-8. **The plan's layering rule vs this step.** The check script, its baseline, the examples' tools and these docs have to
+8. **Secret scans.** agent-sign's CI runs gitleaks and its own history scan, and the examples (hashes, public keys) trip both. The history scan allows the 32 files with hex digests one by one by blob hash. gitleaks (`.gitleaks.toml`) allows only three shapes of public data (NATS public keys, Ed25519 SPKI public keys, WebAuthn authenticator data), only under `test-vectors/vectors`, `captured` and the manifest, only for its generic rule; `test-vectors/tools/` stays fully scanned. Two rules were added for the secrets this project handles (`nats-seed`, `json-private-key-field`, `json-jwk-private-d`). `test-vectors/tools/plant-secrets-test.sh` plants fake seeds in a throwaway clone and shows each is caught by one of the two scans, except one documented gap: a seed placed in a field that holds public keys (e.g. `rawB64`) cannot be told from a public key by shape and is left to review.
+9. **The plan's layering rule vs this step.** The check script, its baseline, the examples' tools and these docs have to
    name the other products. The product-names check must exempt exactly `scripts/check-one-signer*`, `test-vectors/` and
    `docs/signing-step0/`, or they go when the count reaches 0.
 
