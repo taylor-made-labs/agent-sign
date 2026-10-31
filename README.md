@@ -684,7 +684,15 @@ agent-sign deny --all        # answer no to all of them and close their prompts
 agent-sign status            # is the service running
 agent-sign doctor            # check the whole setup, with fixes
 agent-sign trust-line        # the allowed-signers lines for this machine's agents
+agent-sign verify <rev>      # check a commit's signature, then say how the agent's name was established
 ```
+
+`agent-sign verify` checks the signature against the allowed-signers file
+git names, with `ssh-keygen` (never git's signing program), and only when it
+verifies prints `attestation: ...`: "approval" for a commit signed on a
+commit approval, and "claimed by a process in a shared account" for a
+certificate that records nothing (see `docs/caller-identity.md`). Otherwise
+it prints `not verified: <why>` and exits 1.
 
 ## Uninstall
 

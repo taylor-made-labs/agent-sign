@@ -30,7 +30,26 @@
 //! refuses to sign a commit whose committer date lies outside the signing
 //! certificate's validity window (`SessionSigner::check_commit_date`): git
 //! checks a certificate at the commit's own date, so a commit backdated or
-//! postdated into another window must not get a signature at all.
+//! postdated into another window must not get a signature at all. A token's
+//! signature is also refused unless the commit's one committer line has the
+//! token's principal as its email (P2, docs/caller-identity.md): read by a
+//! person, a commit naming the person as committer would show the person
+//! with a Good signature.
+//!
+//! **Approved commits** (`SignApproved`, docs/caller-identity.md path 1):
+//! when `[approvals] commitments_key` is set, a commit approval signed by
+//! that key gets the commit signed as the agent it names, with a one-off
+//! key and certificate whose attestation records the approval's hash
+//! (`agent_sign::commit_approval` checks the approval and the commit; this
+//! file adds the protected branches, the nonce, recorded and synced under
+//! the state lock before signing, and the principal never being one the
+//! plain path signs as). No lease is asked for or left: the approval is the
+//! authority, and a lease would let later callers sign in that working copy
+//! without one. Nor does `max_commits_per_minute` apply: the rate there is
+//! one signature per approval, each needing the commitments key, so the
+//! commitments check decides how many commits an agent makes. Before any
+//! lock is taken a request costs one signature check, so a flood of forged
+//! approvals costs only CPU.
 
 use std::collections::HashMap;
 use std::fs;
@@ -45,12 +64,16 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 
-use agent_sign::agents_ca::{AgentsCa, BlockUpdate, CertificateIssuer, SessionSigners};
+use agent_sign::agents_ca::{
+    AgentsCa, BlockUpdate, CertificateIssuer, SessionSigner, SessionSigners,
+};
 use agent_sign::approval::{
     Approval, Asked, BranchReach, MAX_PENDING_REQUESTS, RefusalBackoff, auth_reason, confirm,
     has_unsafe_display_chars, platform_authenticator,
 };
+use agent_sign::attestation::Attestation;
 use agent_sign::attribution::{AgentIdentity, IdentityPolicy};
+use agent_sign::commit_approval::{ApprovalStore, CommitmentsKey};
 use agent_sign::config::{ApprovalMode, Config};
 use agent_sign::lease::{Coverage, LeaseEngine, LeasePolicy, WorkToCheck};
 use agent_sign::protocol::{
@@ -120,9 +143,22 @@ struct DaemonState {
     pending: HashMap<String, Arc<PendingAsk>>,
     /// Holds new requests back after a refused one (see `RefusalBackoff`).
     backoff: RefusalBackoff,
+    /// The approval path, when `[approvals] commitments_key` is set.
+    approvals: Option<ApprovalPath>,
     /// When every lease's work was last checked, by a listing or the
     /// background sweep; the sweep waits [`WORK_SWEEP_INTERVAL`] from here.
     last_work_sweep: Instant,
+}
+
+/// The approval path's settings and state (see the module documentation).
+struct ApprovalPath {
+    /// The commitments approval key: only its approvals are signed on.
+    key: CommitmentsKey,
+    /// This machine's `[identity] machine`, which every approval must name.
+    machine: String,
+    /// The used nonces and approved principals, on disk; held under the
+    /// state lock, so checking a nonce and recording it are one step.
+    store: ApprovalStore,
 }
 
 /// One approval request waiting for the person. Every commit asking for the
@@ -441,6 +477,37 @@ fn run_daemon(
     // Before any private key exists: no core files, and (Linux) no other
     // program of this user can read this memory. Fails closed.
     agent_sign::hardening::protect_process_memory()?;
+    // The approval path, when the user's config names the commitments key
+    // (checked when the config loaded, with the machine it needs). Its store
+    // must read in full, or the service doesn't start: a store it couldn't
+    // trust would let a used approval sign again.
+    let approvals = match &config.approvals.commitments_key {
+        None => {
+            eprintln!(
+                "[agent-signd] approvals: off ([approvals] commitments_key isn't set), so                  SignApproved requests are refused"
+            );
+            None
+        }
+        Some(line) => {
+            let key = CommitmentsKey::parse(line)
+                .map_err(|e| format!("[approvals] commitments_key: {e}"))?;
+            let machine = config
+                .identity
+                .machine
+                .clone()
+                .ok_or("[approvals] commitments_key needs [identity] machine")?;
+            let store = ApprovalStore::open(&base_dir, agent_sign::agents_ca::now_secs())?;
+            eprintln!(
+                "[agent-signd] approvals: signs commits approved by the commitments key {} for                  machine {machine}",
+                key.fingerprint()
+            );
+            Some(ApprovalPath {
+                key,
+                machine,
+                store,
+            })
+        }
+    };
     let ca = start_authority(&base_dir, &identity.domain)?;
 
     let socket_path = custom_socket
@@ -507,6 +574,7 @@ fn run_daemon(
         auto_approve: effective_auto_approve,
         pending: HashMap::new(),
         backoff: RefusalBackoff::new(refusal_backoff),
+        approvals,
         last_work_sweep: Instant::now(),
     }));
 
@@ -781,6 +849,26 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
                 Err(message) => Response::Error { message },
             }
         }
+        Request::SignApproved {
+            approval,
+            approval_signature,
+            buffer_b64,
+            repo,
+            branch,
+        } => match sign_approved(
+            &state,
+            &approval,
+            &approval_signature,
+            &buffer_b64,
+            &repo,
+            &branch,
+        ) {
+            Ok(signature_pem) => Response::Signed { signature_pem },
+            Err(message) => {
+                eprintln!("[agent-signd] Refused an approved commit: {message}");
+                Response::Error { message }
+            }
+        },
         Request::GetStatus { repo } => {
             let st = state.lock().unwrap();
             let (active, lease_id, branch, expires_in_secs) =
@@ -935,6 +1023,7 @@ fn sign_candidate(
     let buffer = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .map_err(|_| "candidate is not valid base64")?;
+    check_committer(&buffer, &terms.identity.principal)?;
     let config =
         Config::try_load_selected(selected_config.as_deref(), Some(Path::new(&terms.repo)))?;
     if agent_sign::lease::branch_matches_blocked(
@@ -998,6 +1087,153 @@ fn sign_candidate(
     Ok(signer.sign_git_buffer(&buffer))
 }
 
+/// Refuses a commit `buffer` unless it has exactly one `committer` line and
+/// that line's email is `principal`, the identity the signature is for (P2,
+/// docs/caller-identity.md): a Good signature on a commit whose committer is
+/// the person, or another agent, would read as theirs. The wrapper always
+/// commits under the agent's own name and principal (see
+/// `agent_sign::attribution::identity_env`), so only a hand-made request
+/// is refused.
+fn check_committer(buffer: &[u8], principal: &str) -> Result<(), String> {
+    let text = std::str::from_utf8(buffer).map_err(|_| "the commit isn't UTF-8")?;
+    let headers = text.split_once("\n\n").map_or(text, |(h, _)| h);
+    let mut committers = headers
+        .split('\n')
+        .filter_map(|l| l.strip_prefix("committer "));
+    let (Some(committer), None) = (committers.next(), committers.next()) else {
+        return Err(
+            "the commit doesn't have exactly one committer line, so it wasn't signed".into(),
+        );
+    };
+    let email = committer
+        .split_once('<')
+        .and_then(|(_, rest)| rest.split_once('>'))
+        .map(|(email, _)| email);
+    if email != Some(principal) {
+        return Err(format!(
+            "the commit's committer isn't {principal}, the agent this signature is for, so it \
+             wasn't signed: an agent's commit names the agent as its committer"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the plain path (a token of today's git wrapper) is signing as
+/// `principal` in this run: a token for it is outstanding, or its session
+/// signer is held. The approval path refuses such a principal, so one name
+/// is never claimed one way and established another.
+fn plain_path_holds(st: &DaemonState, principal: &str) -> bool {
+    st.signers.holds(principal)
+        || st
+            .valid_tokens
+            .values()
+            .any(|(_, t)| t.identity.principal == principal)
+        || st
+            .run_tokens
+            .values()
+            .any(|t| t.identity.principal == principal)
+}
+
+/// Signs the commit in `buffer_b64` as the agent a commit approval names
+/// (see the module documentation and `agent_sign::commit_approval`). Every
+/// check that needs no service state runs first, without the lock; then,
+/// under the lock, the branch, the principal and the nonce are checked, the
+/// nonce is recorded and synced to disk, and only then is the signature
+/// made, with a one-off key whose certificate records the approval's hash.
+/// A refusal before that leaves the approval unused.
+fn sign_approved(
+    state: &Arc<Mutex<DaemonState>>,
+    approval: &str,
+    approval_signature: &str,
+    buffer_b64: &str,
+    repo: &str,
+    branch: &str,
+) -> Result<String, String> {
+    let (key, machine, policy, selected_config) = {
+        let st = state.lock().unwrap();
+        let Some(path) = &st.approvals else {
+            return Err(
+                "the approval path is off: agent-sign's config sets no [approvals] \
+                 commitments_key"
+                    .into(),
+            );
+        };
+        (
+            path.key.clone(),
+            path.machine.clone(),
+            st.identity.clone(),
+            st.config_file.clone(),
+        )
+    };
+    let buffer = base64::engine::general_purpose::STANDARD
+        .decode(buffer_b64)
+        .map_err(|_| "the commit is not valid base64")?;
+    let canonical = fs::canonicalize(repo)
+        .map(|p| p.to_string_lossy().into_owned())
+        .map_err(|_| format!("approval refused: the working copy {repo:?} doesn't exist"))?;
+    let approved = agent_sign::commit_approval::check(
+        &agent_sign::commit_approval::Context {
+            key: &key,
+            machine: &machine,
+            policy: &policy,
+            now: agent_sign::agents_ca::now_secs(),
+        },
+        &agent_sign::commit_approval::Presented {
+            text: approval,
+            signature: approval_signature,
+            buffer: &buffer,
+            repo: &canonical,
+            branch,
+        },
+    )?;
+    // The repository's own protected branches (its file can only add some).
+    let config =
+        Config::try_load_selected(selected_config.as_deref(), Some(Path::new(&canonical)))?;
+    if agent_sign::lease::branch_matches_blocked(branch, &config.security.repo_block_branches) {
+        return Err(format!(
+            "approval refused: branch '{branch}' is protected by the repository's policy"
+        ));
+    }
+
+    let mut st = state.lock().unwrap();
+    if st.lease_engine.is_branch_blocked(branch) {
+        return Err(format!("approval refused: branch '{branch}' is protected"));
+    }
+    let principal = approved.approval.principal.as_str();
+    if plain_path_holds(&st, principal) {
+        return Err(format!(
+            "approval refused: {principal} is signing through the git wrapper's plain path in \
+             this run, so an approval can't name it too"
+        ));
+    }
+    let st = &mut *st;
+    let path = st.approvals.as_mut().ok_or("the approval path is off")?;
+    if path.store.is_used(&approved.approval.nonce) {
+        return Err("approval refused: it was already used".into());
+    }
+    let attestation = Attestation::Approval {
+        sha256: approved.sha256.clone(),
+    };
+    let signer = SessionSigner::attested(
+        st.ca.as_ref(),
+        principal,
+        agent_sign::agents_ca::now_secs(),
+        &attestation,
+    )?;
+    signer.check_commit_date(&buffer)?;
+    path.store.record(
+        &approved.approval.nonce,
+        approved.approval.expires_at,
+        principal,
+    )?;
+    eprintln!(
+        "[agent-signd] An approved commit signs as {principal} in {canonical:?} on branch \
+         '{branch}' (approval sha256 {})",
+        approved.sha256
+    );
+    Ok(signer.sign_git_buffer(&buffer))
+}
+
 /// Issues a token that signs as `identity` in `repo` on `branch`: a
 /// single-use one for a commit, or (`run`) one for every commit a git run
 /// makes. Either needs a lease in force for the repository and branch, which
@@ -1028,6 +1264,23 @@ fn issue_token(
     {}
     let mut st = state.lock().unwrap();
     prune_tokens(&mut st);
+    // A principal an approval was signed for is the approval path's alone:
+    // the plain path, where the caller names itself, never signs as it.
+    // Checked under the same lock hold that stores the token, so an approval
+    // recorded meanwhile can't slip between the check and the token.
+    if st
+        .approvals
+        .as_ref()
+        .is_some_and(|a| a.store.was_approved(&identity.principal))
+    {
+        return Response::Error {
+            message: format!(
+                "agent identity refused: {} was named by a commit approval, so only an \
+                 approval signs as it",
+                identity.principal
+            ),
+        };
+    }
     let issued = if run {
         st.lease_engine.issue_run_token(&repo, &branch)
     } else {

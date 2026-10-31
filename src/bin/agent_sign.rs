@@ -1,6 +1,6 @@
 //! `agent-sign`: the command line for agent-sign.
 //!
-//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `doctor`, `--version`, `--help`. Any other
+//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `verify`, `doctor`, `--version`, `--help`. Any other
 //! arguments are treated as git calling it as `gpg.ssh.program`, exactly as
 //! `agent-sign` did, so `agent-sign` can be a link to this program. New setups
 //! point git at `agent-ssh-sign` instead.
@@ -39,6 +39,9 @@ fn main() -> ExitCode {
         }
         if first_arg == "trust-line" {
             return run_trust_line();
+        }
+        if first_arg == "verify" {
+            return run_verify(&args[2..]);
         }
         if first_arg == "--version" || first_arg == "-v" || first_arg == "-V" {
             println!("agent-sign {}", env!("CARGO_PKG_VERSION"));
@@ -81,6 +84,9 @@ fn print_help() {
         "  agent-sign trust-line                    (Print the allowed-signers line that trusts agents' signatures)"
     );
     println!(
+        "  agent-sign verify <rev>                  (Check a commit's signature, then say how its signer's name was established)"
+    );
+    println!(
         "  agent-sign doctor                        (Run full system diagnostics and check health)"
     );
     println!("  agent-sign --version                     (Show version)");
@@ -118,6 +124,36 @@ fn run_trust_line() -> ExitCode {
         println!("{line}");
     }
     ExitCode::SUCCESS
+}
+
+/// `agent-sign verify <rev>`, in a repository: checks the commit's
+/// signature against the allowed-signers file git names, with ssh-keygen,
+/// and only when it verifies prints how the signer's identity was
+/// established (`attestation: ...`; see `agent_sign::verify`). Otherwise it
+/// prints "not verified: <why>", and no attestation, and exits 1.
+fn run_verify(args: &[String]) -> ExitCode {
+    let [rev] = args else {
+        eprintln!("usage: agent-sign verify <rev>");
+        return ExitCode::from(2);
+    };
+    let dir = match env::current_dir() {
+        Ok(dir) => dir,
+        Err(e) => {
+            eprintln!("agent-sign verify: not verified: no current folder ({e})");
+            return ExitCode::from(1);
+        }
+    };
+    match agent_sign::verify::verify_commit(&dir, rev) {
+        Ok(verified) => {
+            println!("verified: Good signature for {}", verified.principal);
+            println!("attestation: {}", verified.attestation);
+            ExitCode::SUCCESS
+        }
+        Err(why) => {
+            eprintln!("agent-sign verify: not verified: {why}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 fn run_leases() -> ExitCode {

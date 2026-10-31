@@ -16,7 +16,9 @@
 //! people's names never allowed, see [`IdentityConfig`]) is read only from
 //! the user's own file: a repository's file can't set it (it is ignored
 //! there, like every table but `[security]`), since it decides whose names
-//! the service certifies.
+//! the service certifies. `[approvals]` (the commitments approval key, see
+//! [`ApprovalsConfig`]) is the same: only the user's own file sets it, since
+//! it decides whose approvals the service signs on.
 
 use crate::attribution::AttributionMode;
 use crate::paths;
@@ -39,6 +41,48 @@ pub struct Config {
     pub ssh: SshConfig,
     #[serde(default)]
     pub identity: IdentityConfig,
+    #[serde(default)]
+    pub approvals: ApprovalsConfig,
+}
+
+/// `[approvals]`: the suite's model layer's way to have a commit signed
+/// (docs/caller-identity.md, path 1). The commitments check approves a
+/// commit and signs the approval with the commitments approval key; the
+/// service signs the commit as the agent the approval names only when that
+/// key signed it (see [`crate::commit_approval`]). Read only from the user's
+/// own `~/.agent-sign/config.toml` (or the service's `--config` file), never
+/// from a repository's `.agent-sign.toml`: whoever sets this key decides
+/// which commits get agents' signatures.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct ApprovalsConfig {
+    /// The commitments approval key's public key, one OpenSSH line
+    /// (`ssh-ed25519 AAAA... [comment]`). Unset (the default) turns the
+    /// approval path off: every `SignApproved` request is refused. Needs
+    /// `[identity] machine`, since every approval names the machine it is
+    /// for. Checked by [`ApprovalsConfig::check`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commitments_key: Option<String>,
+}
+
+impl ApprovalsConfig {
+    /// Whether these settings read: no key, or exactly one plain
+    /// `ssh-ed25519` public key line (not a certificate, not several keys),
+    /// with `[identity] machine` (`identity`) set. A bad key stops the
+    /// service at start rather than leaving the approval path quietly off.
+    pub fn check(&self, identity: &IdentityConfig) -> Result<(), String> {
+        let Some(line) = &self.commitments_key else {
+            return Ok(());
+        };
+        crate::commit_approval::CommitmentsKey::parse(line)
+            .map_err(|e| format!("[approvals] commitments_key: {e}"))?;
+        if identity.machine.is_none() {
+            return Err(
+                "[approvals] commitments_key is set, but [identity] machine isn't: every commit                  approval names the machine it is for, so this machine must have a name to check                  it against"
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
 }
 
 /// `[identity]`: which names this machine's agents get. Read only from the
@@ -625,7 +669,7 @@ const RETIRED_KEYS: &[(&str, &str)] = &[("security", "auto_revoke_on_branch_dele
 
 /// Keys [`Config`] reads that its defaults leave out (an unset `Option`
 /// isn't serialized), by table, so [`known_keys`] still knows them.
-const OPTIONAL_KEYS: &[(&str, &str)] = &[("identity", "machine")];
+const OPTIONAL_KEYS: &[(&str, &str)] = &[("identity", "machine"), ("approvals", "commitments_key")];
 
 /// Every table and key [`Config`] reads, from its own defaults (each field
 /// serializes, so none is missed), plus [`RETIRED_KEYS`] and
@@ -800,6 +844,7 @@ impl Config {
         let config: Config = parsed.try_into()?;
         config.validate_selected_security()?;
         config.identity.check_against(&config.human)?;
+        config.approvals.check(&config.identity)?;
         Ok(config)
     }
 
@@ -1053,6 +1098,7 @@ impl Config {
 
         config.validate_selected_security()?;
         config.identity.check_against(&config.human)?;
+        config.approvals.check(&config.identity)?;
         Ok(config)
     }
 }
@@ -1168,5 +1214,64 @@ mod identity_config_tests {
         let ignored = tighten_with_repo_file(&mut config, &file);
         assert_eq!(ignored, ["[identity]"]);
         assert_eq!(config.identity, IdentityConfig::default());
+    }
+
+    /// The commitments approval key's public line, from a fixed seed.
+    fn commitments_line() -> String {
+        let key = ed25519_dalek::SigningKey::from_bytes(&[21u8; 32]);
+        crate::crypto::openssh_ed25519_line(&key.verifying_key())
+    }
+
+    #[test]
+    fn the_approvals_table_is_read_from_the_users_file_and_checked() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = paths::state_dir_in(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let line = commitments_line();
+        std::fs::write(
+            &file,
+            format!("[identity]\nmachine = \"hetzner\"\n[approvals]\ncommitments_key = \"{line} commitments\"\n"),
+        )
+        .unwrap();
+        Config::check_file(&file).unwrap();
+        let config = Config::load_from_file(&file).unwrap();
+        assert_eq!(
+            config.approvals.commitments_key.as_deref(),
+            Some(format!("{line} commitments").as_str())
+        );
+
+        let refused = [
+            ("no machine", format!("[approvals]\ncommitments_key = \"{line}\"\n")),
+            (
+                "not a key",
+                "[identity]\nmachine = \"hetzner\"\n[approvals]\ncommitments_key = \"ssh-ed25519 nope\"\n".to_string(),
+            ),
+            (
+                "two keys",
+                format!("[identity]\nmachine = \"hetzner\"\n[approvals]\ncommitments_key = \"{line}\\n{line}\"\n"),
+            ),
+            (
+                "an unknown key",
+                format!("[identity]\nmachine = \"hetzner\"\n[approvals]\nkey = \"{line}\"\n"),
+            ),
+        ];
+        for (what, content) in refused {
+            std::fs::write(&file, content).unwrap();
+            assert!(Config::load_from_file(&file).is_err(), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_repository_file_cant_set_the_approval_key() {
+        let mut config = Config::default();
+        let file: toml::Value = toml::from_str(&format!(
+            "[approvals]\ncommitments_key = \"{}\"\n",
+            commitments_line()
+        ))
+        .unwrap();
+        let ignored = tighten_with_repo_file(&mut config, &file);
+        assert_eq!(ignored, ["[approvals]"]);
+        assert_eq!(config.approvals, ApprovalsConfig::default());
     }
 }

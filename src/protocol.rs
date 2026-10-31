@@ -103,6 +103,20 @@ pub enum Request {
         #[serde(default)]
         branch: Option<String>,
     },
+    /// A signature over `buffer_b64` as the agent a commit approval names
+    /// (docs/caller-identity.md, path 1). `approval` is the approval's exact
+    /// JSON text ([`crate::commit_approval::CommitApproval`]),
+    /// `approval_signature` an armored SSHSIG over it by the commitments
+    /// approval key in [`crate::commit_approval::APPROVAL_NAMESPACE`], and
+    /// `repo` and `branch` where the commit is made. Answered
+    /// [`Response::Signed`] only when every check passes; needs no lease.
+    SignApproved {
+        approval: String,
+        approval_signature: String,
+        buffer_b64: String,
+        repo: String,
+        branch: String,
+    },
     GetStatus {
         repo: String,
     },

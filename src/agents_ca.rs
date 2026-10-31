@@ -31,6 +31,14 @@
 //! trust lines ([`update_allowed_signers`]), so a new authority is trusted
 //! with no step of the user's.
 //!
+//! A certificate for an identity that something established (a commit
+//! approval today, the trusted launcher later) records how, in the
+//! [`crate::attestation::EXTENSION`] extension, and its key id is just
+//! "<principal> on <host>". One without an attestation (today's plain path,
+//! where a process of the account claims a session) keeps the key id that
+//! says the name was claimed ([`key_id`]), until that path stops being
+//! signed (docs/caller-identity.md, P7).
+//!
 //! Signatures are SSHSIG (namespace "git", sha512) with the certificate as
 //! the public key, which is what `ssh-keygen -Y sign` makes with a
 //! certificate, so `ssh-keygen -Y verify` and git accept them unchanged.
@@ -52,6 +60,7 @@ use ssh_key::private::Ed25519Keypair;
 use ssh_key::public::{Ed25519PublicKey, KeyData};
 use ssh_key::{Certificate, PrivateKey};
 
+use crate::attestation::Attestation;
 use crate::crypto::sshsig_armored;
 
 /// Where earlier development builds of this change kept the authority's
@@ -363,12 +372,16 @@ pub trait CertificateIssuer: Send {
     fn public_key_openssh(&self) -> String;
 
     /// A user certificate for `subject`, naming `principal` only, valid
-    /// from a little before `now` (seconds) for [`CERT_LIFETIME_SECS`].
+    /// from a little before `now` (seconds) for [`CERT_LIFETIME_SECS`]. With
+    /// an `attestation`, it carries it as the
+    /// [`crate::attestation::EXTENSION`] extension; without one, it has no
+    /// extensions and its key id says the name was claimed ([`key_id`]).
     fn issue(
         &self,
         principal: &str,
         subject: &VerifyingKey,
         now: u64,
+        attestation: Option<&Attestation>,
     ) -> Result<Certificate, String>;
 }
 
@@ -404,15 +417,24 @@ impl AgentsCa {
     }
 }
 
-/// What a certificate's key id says about it: whose name, on which host,
-/// and how that name was established. Today every agent and agent-sign run
-/// in one account, so any process in it can claim any agent's session, and
-/// the name is "claimed by a process in a shared account", not proven
-/// (security review fix round, 31 Oct 2026). Proving it, from the trusted
-/// launcher or an approval with agent-sign in its own account, is agent-sign's
-/// top-priority work in progress; the key id will say so when it does.
+/// What the key id of a certificate without an attestation says: whose
+/// name, on which host, and that the name was claimed. On today's plain path
+/// every agent and agent-sign run in one account, so any process in it can
+/// claim any agent's session, and the name is "claimed by a process in a
+/// shared account", not established (security review fix round, 31 Oct
+/// 2026). A certificate with an attestation says how its name was
+/// established in its extension instead, and its key id is
+/// [`attested_key_id`].
 pub fn key_id(principal: &str, host: &str) -> String {
     format!("{principal} on {host}, {CLAIMED}")
+}
+
+/// The key id of a certificate that carries an attestation: "<principal> on
+/// <host>". How the name was established is in the extension, which `agent-sign
+/// verify` reads only after the signature verifies, so the key id doesn't
+/// repeat it.
+pub fn attested_key_id(principal: &str, host: &str) -> String {
+    format!("{principal} on {host}")
 }
 
 /// How an agent's name is established today (see [`key_id`]); `agent-sign
@@ -425,16 +447,19 @@ impl CertificateIssuer for AgentsCa {
         crate::crypto::openssh_ed25519_line(&signing.verifying_key())
     }
 
-    /// A user certificate for `subject`, naming `principal` only: key id
-    /// [`key_id`] ("<principal> on <host>, claimed by a process in a shared
-    /// account"), valid from [`CERT_BACKDATE_SECS`] before `now`
-    /// for [`CERT_LIFETIME_SECS`] after it, no critical options, no
-    /// extensions, a random serial and nonce.
+    /// A user certificate for `subject`, naming `principal` only, valid
+    /// from [`CERT_BACKDATE_SECS`] before `now` for [`CERT_LIFETIME_SECS`]
+    /// after it, no critical options, a random serial and nonce. Without an
+    /// `attestation`: key id [`key_id`] ("<principal> on <host>, claimed by
+    /// a process in a shared account") and no extensions. With one: key id
+    /// [`attested_key_id`] and the one extension
+    /// [`crate::attestation::EXTENSION`].
     fn issue(
         &self,
         principal: &str,
         subject: &VerifyingKey,
         now: u64,
+        attestation: Option<&Attestation>,
     ) -> Result<Certificate, String> {
         let mut nonce = [0u8; 32];
         OsRng.fill_bytes(&mut nonce);
@@ -446,15 +471,24 @@ impl CertificateIssuer for AgentsCa {
             now + CERT_LIFETIME_SECS,
         )
         .map_err(ssh_err)?;
+        let id = match attestation {
+            Some(_) => attested_key_id(principal, &self.host),
+            None => key_id(principal, &self.host),
+        };
         builder
             .serial(OsRng.next_u64())
             .map_err(ssh_err)?
-            .key_id(key_id(principal, &self.host))
+            .key_id(id)
             .map_err(ssh_err)?
             .cert_type(CertType::User)
             .map_err(ssh_err)?
             .valid_principal(principal)
             .map_err(ssh_err)?;
+        if let Some(attestation) = attestation {
+            builder
+                .extension(crate::attestation::EXTENSION, attestation.encode())
+                .map_err(ssh_err)?;
+        }
         builder.sign(&self.private_key()).map_err(ssh_err)
     }
 }
@@ -468,10 +502,33 @@ pub struct SessionSigner {
 }
 
 impl SessionSigner {
-    /// A new key for `principal`, with a certificate from `ca`.
+    /// A new key for `principal`, with a certificate from `ca` that records
+    /// no attestation (today's plain path; see [`key_id`]).
     pub fn new(ca: &dyn CertificateIssuer, principal: &str, now: u64) -> Result<Self, String> {
+        Self::make(ca, principal, now, None)
+    }
+
+    /// A new key for `principal`, with a certificate from `ca` that carries
+    /// `attestation`: how this identity was established. The service makes
+    /// one for each approved commit and drops it after the one signature, so
+    /// the attestation (the approval's hash) belongs to that commit alone.
+    pub fn attested(
+        ca: &dyn CertificateIssuer,
+        principal: &str,
+        now: u64,
+        attestation: &Attestation,
+    ) -> Result<Self, String> {
+        Self::make(ca, principal, now, Some(attestation))
+    }
+
+    fn make(
+        ca: &dyn CertificateIssuer,
+        principal: &str,
+        now: u64,
+        attestation: Option<&Attestation>,
+    ) -> Result<Self, String> {
         let key = SigningKey::generate(&mut OsRng);
-        let cert = ca.issue(principal, &key.verifying_key(), now)?;
+        let cert = ca.issue(principal, &key.verifying_key(), now, attestation)?;
         Ok(Self {
             valid_after: cert.valid_after(),
             valid_before: cert.valid_before(),
@@ -623,6 +680,13 @@ impl SessionSigners {
         Ok(&entry.0)
     }
 
+    /// Whether a signer for `principal` is held: the plain path has signed
+    /// as it in this run, recently. The approval path refuses such a
+    /// principal, so one name is never established two ways at once.
+    pub fn holds(&self, principal: &str) -> bool {
+        self.by_principal.contains_key(principal)
+    }
+
     /// How many session signers are held.
     pub fn len(&self) -> usize {
         self.by_principal.len()
@@ -647,6 +711,7 @@ mod tests {
                 "codex.12345678@agents.local",
                 &key.verifying_key(),
                 1_000_000,
+                None,
             )
             .unwrap();
         assert_eq!(cert.valid_principals(), ["codex.12345678@agents.local"]);
@@ -662,6 +727,33 @@ mod tests {
         assert_eq!(cert.cert_type(), CertType::User);
         assert!(cert.critical_options().is_empty());
         assert!(cert.extensions().is_empty());
+    }
+
+    /// A certificate made with an attestation carries it as its one
+    /// extension, and its key id no longer says the name was claimed.
+    #[test]
+    fn an_attested_certificate_carries_its_attestation_as_an_extension() {
+        let ca = AgentsCa::from_seed([9u8; 32], "test-host");
+        let key = SigningKey::from_bytes(&[3u8; 32]);
+        let attestation = Attestation::Approval {
+            sha256: "cd".repeat(32),
+        };
+        let cert = ca
+            .issue(
+                "codex.12345678@agents.local",
+                &key.verifying_key(),
+                1_000_000,
+                Some(&attestation),
+            )
+            .unwrap();
+        assert_eq!(cert.key_id(), "codex.12345678@agents.local on test-host");
+        assert!(cert.critical_options().is_empty());
+        assert_eq!(cert.extensions().len(), 1);
+        let value = cert
+            .extensions()
+            .get(crate::attestation::EXTENSION)
+            .expect("the attestation extension");
+        assert_eq!(Attestation::decode(value), Some(attestation));
     }
 
     #[test]

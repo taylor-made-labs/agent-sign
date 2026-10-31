@@ -1,10 +1,39 @@
 # Caller identity: who is asking for a signature
 
-Status: design, with failing tests. Written 31 Oct 2026, after the
-independent security review of `feat/servers` at f3c9278. The fix isn't
-built yet. It's done when every test in `tests/test_caller_identity.rs`
+Status: being built. Written 31 Oct 2026, after the independent security
+review of `feat/servers` at f3c9278. It's done when every test in
+`tests/test_caller_identity.rs` and `tests/test_caller_identity_extra.rs`
 passes here, and every test in `tests/test_caller_identity_sitting.rs`
 passes on the server after the sitting.
+
+Built so far (build plan steps S1 to S4, 31 Oct 2026):
+
+- **The approval path** (path 1 below): `[approvals] commitments_key` in
+  agent-sign's own config, and the `SignApproved` request
+  (`src/commit_approval.rs`, the handler in `src/bin/agent_signd.rs`). It
+  also requires the commit's author to be the approved principal, checks
+  and records the nonce in one step under the service's lock, synced to
+  disk before signing, and neither needs nor leaves a lease. Its rate
+  limit is the approvals themselves: one signature per approval, each
+  needing the commitments key; `max_commits_per_minute` doesn't apply. An
+  approved principal is refused to the plain path from then on, and the
+  approval path refuses a principal the plain path is signing as in this
+  run. (The launcher, when built, must also never draw a session whose
+  principal an approval has named: `~/.agent-sign/approvals/principals`.)
+- **Attestations** (`src/attestation.rs`): approved commits' certificates
+  carry `attestation@agent-sign` = `approval sha256=<hash of the approval
+  text>`. Certificates from today's plain path carry none, and keep the key
+  id that says the name was claimed.
+- **The committer check**: a token's signature is refused unless the
+  commit's one committer is the token's principal (P2).
+- **`agent-sign verify <rev>`** (`src/verify.rs`): checks the signature
+  with `ssh-keygen` from `PATH` against the allowed-signers file git names
+  (scope-less, through the real git), at the committer's date, and only
+  then prints the attestation; otherwise `not verified: <why>`, exit 1.
+
+Not built yet: the launcher and sessions, the switch that stops signing
+plain processes (P7), the state lock and trust written only at install
+(P3), and system mode.
 
 ## The problem
 

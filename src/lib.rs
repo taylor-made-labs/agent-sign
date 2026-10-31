@@ -19,7 +19,9 @@ compile_error!(
 pub mod accounts;
 pub mod agents_ca;
 pub mod approval;
+pub mod attestation;
 pub mod attribution;
+pub mod commit_approval;
 pub mod config;
 pub mod crypto;
 #[cfg(target_os = "macos")]
@@ -34,4 +36,5 @@ pub mod paths;
 pub mod protocol;
 pub mod repo_info;
 pub mod ssh_sign;
+pub mod verify;
 pub mod work;
