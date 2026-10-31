@@ -30,6 +30,10 @@
 
 #![allow(dead_code)]
 
+#[path = "support/die_with_parent.rs"]
+mod die_with_parent;
+use die_with_parent::DieWithParent;
+
 use base64::Engine;
 use std::ffi::OsString;
 use std::fs;
@@ -298,6 +302,7 @@ impl World {
     fn service_command(&self) -> Command {
         let log = fs::File::create(self.home.join("service.log")).unwrap();
         let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-signd")));
+        cmd.die_with_parent();
         cmd.arg("--socket")
             .arg(&self.socket)
             .arg("--auto-approve")
@@ -663,8 +668,20 @@ fn assert_name_refused(w: &mut World, name: &str, what: &str) {
 #[test]
 fn m2_a_person_s_name_in_allowed_agents_is_refused_without_git_naming_the_person() {
     for name in ["taylor", "root", "admin"] {
+        // DELIBERATE EVAL CHANGE (fix round 1, 31 Oct 2026): a product for
+        // anyone can't know that "taylor" is a person's name with nothing
+        // configured (CI machines have no taylor account), so the taylor
+        // case lists Taylor in `[identity] people`. root and admin are still
+        // refused with nothing configured.
+        let people = if name == "taylor" {
+            "people = [\"Taylor\"]\n"
+        } else {
+            ""
+        };
         let mut w = World::with_git_name(
-            &config_with(&format!("[identity]\nallowed_agents = [\"{name}\"]\n")),
+            &config_with(&format!(
+                "[identity]\nallowed_agents = [\"{name}\"]\n{people}"
+            )),
             AGENT_GIT_NAME,
         );
         // The world is what the finding describes.
@@ -689,9 +706,14 @@ fn m2_a_person_s_name_in_allowed_agents_is_refused_without_git_naming_the_person
 /// Fails today because the daemon grants a token for any slug on the list.
 #[test]
 fn m2_the_service_never_certifies_taylor_root_or_admin_whatever_allowed_agents_says() {
+    // DELIBERATE EVAL CHANGE (fix round 1, 31 Oct 2026): Taylor is listed
+    // in `[identity] people`, since a product for anyone can't know that
+    // "taylor" is a person's name with nothing configured (CI machines have
+    // no taylor account). root and admin with nothing configured are the
+    // test above.
     let mut w = World::with_git_name(
         &config_with(
-            "[identity]\nallowed_agents = [\"taylor\", \"root\", \"admin\", \"totally-real-tool\"]\n",
+            "[identity]\nallowed_agents = [\"taylor\", \"root\", \"admin\", \"totally-real-tool\"]\npeople = [\"Taylor\"]\n",
         ),
         AGENT_GIT_NAME,
     );

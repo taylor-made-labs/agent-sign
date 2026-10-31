@@ -16,8 +16,9 @@
 #      with its own TMPDIR;
 #   2. waits until at least one agent-signd from this checkout's target
 #      folder is running;
-#   3. kills the cargo run and every test binary of that run with SIGKILL,
-#      and NOT the daemons;
+#   3. freezes every test binary of that run (SIGSTOP), so none can stop its
+#      own daemon, counts the daemons alive at that moment, then kills the
+#      cargo run and those test binaries with SIGKILL, and NOT the daemons;
 #   4. waits 5 seconds;
 #   5. counts the agent-signd processes whose command path is under this
 #      checkout's target folder;
@@ -116,10 +117,19 @@ attempt() {
     CARGO_PID=$!
 
     # Poll fast: a test's daemon lives for a fraction of a second. On the
-    # first scan that sees a daemon, kill the run in that same scan: cargo
-    # first, so it starts no further test binary, then every test binary
-    # that scan saw. SIGKILL, so no cleanup runs, as when a session is cut
-    # off. The daemons are not touched.
+    # first scan that sees a daemon, kill the run in that same scan: freeze
+    # every test binary that scan saw (SIGSTOP), so no test can stop its
+    # daemon itself, kill cargo, so it starts no further test binary, count
+    # the daemons alive at that moment, then kill the frozen test binaries.
+    # SIGKILL, so no cleanup runs, as when a session is cut off. The daemons
+    # are not touched.
+    #
+    # EVAL FIX (fix round 1, 31 Oct 2026): the daemons alive "at the kill"
+    # were counted after the test binaries were killed. With the fix in
+    # place a daemon dies within milliseconds of its test (that is the fix),
+    # so that count was always 0 and every attempt "proved nothing": the
+    # check could exit 2, never 0. They are now counted while the tests are
+    # frozen, just before the kill. The pass/fail rule is unchanged.
     local waited_ms=0 pid exe daemons tests
     while :; do
         daemons=0; tests=""
@@ -130,7 +140,9 @@ attempt() {
             esac
         done < <(list_exes)
         if [ "$daemons" -gt 0 ]; then
+            for pid in $tests; do kill -STOP "$pid" 2>/dev/null; done
             kill -9 "$CARGO_PID" 2>/dev/null
+            alive_at_kill="$(count_daemons)"
             for pid in $tests; do kill -9 "$pid" 2>/dev/null; done
             { wait "$CARGO_PID"; } 2>/dev/null
             break
@@ -157,7 +169,6 @@ attempt() {
         sleep 0.2
     done
 
-    alive_at_kill="$(count_daemons)"
     if [ "$alive_at_kill" -eq 0 ]; then
         echo "check-test-daemons-die: no daemon was still alive when the test run was killed (its test had already stopped it); this attempt proved nothing" >&2
         return 3
