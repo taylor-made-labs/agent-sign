@@ -1,0 +1,86 @@
+# scripts/check-one-signer.sh, run on the agents host on 31 Oct 2026 against the main of each repo
+# (clones made from the Mac by git bundle into ~/work/signing-step0/). Command: scripts/check-one-signer.sh --show-tests
+# Exit status: 0
+
+check-one-signer: signing, checking and encoding code outside agent-sign
+  ref: main   repos: unharness ntaild agentic-credentials work-loop 
+  unharness              c3d99fc
+  ntaild                 32e7fc4
+  agentic-credentials    bee1f5c
+  work-loop              ace5d0f
+
+#   piece                                        status    where
+1   ids: canonical JSON + ES256 sign/check       found     unharness/src/ids.ts [ES] 
+2   ActVerifier: passkey + browser-key check     found     unharness/src/acts.ts [KS] 
+3   person-keys: first key per party wins        found     unharness/src/person-keys.ts [K] 
+4   publisher: Ed25519 stream-event signature    found     unharness/src/publisher.ts [ES] 
+5   team-lead signed records                     found     unharness/listeners/src/team-lead/signed.ts [EKS] 
+6   ntaild acts: Ed25519 + registry              found     ntaild/src/ntaild/acts.py [EKS] 
+7   ntaild canonical JSON                        found     ntaild/src/ntaild/canonical.py [E] 
+8   ntaild reviewer's signing                    found     ntaild/src/ntaild/review.py [S] 
+9   agentic-credentials entitlement acts         found     agentic-credentials/src/entitlement/acts.ts [ES] 
+10  agentic-credentials approval relay           found     agentic-credentials/src/approvals/relay.ts [S] 
+11  agentic-credentials admin warrant signing    found     agentic-credentials/src/admin/acts.ts [S] 
+12  work-loop log canonical JSON + hash chain    found     work-loop/src/log/canonical.ts [E] 
+13  model-layer record signing (stand-in) *      found     unharness/listeners/src/model-layer/signing.ts [ES] 
+
+  * model-layer record signing (stand-in): added to unharness main on 31 Oct 2026 (c197285, turn 13 step 2b) after the plan's 29 Oct read; an in-memory stand-in for agent-sign's record signing with its own canonical JSON, certificates and checks
+
+Parts that go with a piece (counted with it, listed so they move with it):
+  unharness/src/node.ts  (piece 2)
+  unharness/src/server-config.ts  (piece 4)
+  unharness/listeners/src/team-lead/team-lead.ts  (piece 5)
+
+Test-only code that signs or hashes (does not count): 41 files
+  agentic-credentials/tests/deploy.test.ts [S]
+  agentic-credentials/tests/key-plants-selfcheck.test.ts [S]
+  agentic-credentials/tests/regressions.test.ts [S]
+  agentic-credentials/tests/repo-hardening.test.ts [S]
+  agentic-credentials/tests/scan-keys-round1.test.ts [S]
+  agentic-credentials/tests/scan-keys-round2.test.ts [S]
+  agentic-credentials/tests/scan-keys-round3.test.ts [S]
+  agentic-credentials/tests/support/key-plants.ts [S]
+  ntaild/conformance/build.py [EK]
+  ntaild/conformance/testkeys.py [KS]
+  ntaild/tests/probes/make_split.py [E]
+  ntaild/tests/test_certificate_emitter.py [E]
+  ntaild/tests/test_map_check.py [ES]
+  ntaild/tests/test_no_silent_defaults.py [E]
+  ntaild/tests/test_open_questions_extraction.py [E]
+  ntaild/tests/test_plan_approval.py [E]
+  ntaild/tests/test_ready_covered.py [E]
+  ntaild/tests/test_signing_rules.py [E]
+  unharness/listeners/test/model-input-0023.test.ts [E]
+  unharness/listeners/test/model-layer-review-23.test.ts [S]
+  unharness/listeners/test/model-layer-roles-hardening.test.ts [E]
+  unharness/listeners/test/starter-merge-policy-source.test.ts [K]
+  unharness/listeners/test/starter-merge-rule-source.test.ts [K]
+  unharness/listeners/test/support/starter-findings.ts [EKS]
+  unharness/test/hardening-periods.test.ts [S]
+  unharness/test/hardening-versions.test.ts [S]
+  unharness/test/merge-policy-signing.test.ts [K]
+  unharness/test/merge-rule-signing.test.ts [K]
+  unharness/test/properties-key-binding.test.ts [KS]
+  unharness/test/properties-robustness.test.ts [S]
+  unharness/test/signing-attribution.test.ts [K]
+  unharness/test/signing-findings-first-passkey.test.ts [K]
+  unharness/test/signing-fixtures.test.ts [S]
+  unharness/test/signing-verifier.test.ts [KS]
+  unharness/test/support/conformance.ts [S]
+  unharness/test/support/probes.ts [K]
+  unharness/test/support/registry.ts [S]
+  unharness/test/support/signing-findings.ts [K]
+  unharness/test/support/signing.ts [S]
+  work-loop/test/agent-text-as-data.test.ts [E]
+  work-loop/test/signed-status-approvals.test.ts [E]
+  agentic-credentials/src/conformance/suite.ts  (test support in src: conformance suite code in src; signs with test keys only)
+
+Hit the patterns, checked, not signing code:
+  ntaild/src/ntaild/routing.py  (mentions the person's first key in a docstring; calls acts.Registry, holds no rule)
+  unharness/dev/library-trial/trial.ts  (a model-library trial harness that imports test support; no signing)
+
+NEW: none
+
+pieces outside agent-sign: 13   (plan listed 12: 12 still found; added since the plan: 1; allowed on a standard WebAuthn library: 0)
+expected: 13
+RESULT: ok
