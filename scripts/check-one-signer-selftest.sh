@@ -106,6 +106,42 @@ done
 for r in unharness ntaild agentic-credentials work-loop; do git -C "$work/$r" commit -q -m "everything moved"; done
 check "when every piece has moved the count reaches 0" 0 'pieces outside agent-sign: 0' --expect 0
 
+
+# ---- the script must fail closed: a baseline that says nothing is never a pass ----
+reset
+base="$here/one-signer-baseline.tsv"
+bl="$work/baselines"; mkdir -p "$bl"
+: > "$bl/empty.tsv"
+printf '@expect\t0\n' > "$bl/only-expect.tsv"
+grep -v '^@expect' "$base" > "$bl/no-expect.tsv"
+grep -v '^@repo' "$base" > "$bl/no-repo.tsv"
+grep -v '^@piece' "$base" > "$bl/no-piece.tsv"
+{ cat "$base"; printf '@repo\tghost-repo\n'; } > "$bl/ghost-repo.tsv"
+{ cat "$base"; printf '@repo\t*\n'; } > "$bl/glob-repo.tsv"
+{ cat "$base"; printf '@repo\t\n'; } > "$bl/blank-repo.tsv"
+sed 's/^@expect.*/@expect	thirteen/' "$base" > "$bl/bad-expect.tsv"
+check "an empty baseline with --expect 0 is not a pass" 2 'baseline' --baseline "$bl/empty.tsv" --expect 0
+check "a baseline holding only @expect 0 is not a pass" 2 'baseline' --baseline "$bl/only-expect.tsv"
+check "a baseline with no @expect and no --expect is not a pass" 2 'baseline' --baseline "$bl/no-expect.tsv"
+check "a baseline with no @repo line is not a pass, even with --expect 0" 2 'baseline' --baseline "$bl/no-repo.tsv" --expect 0
+check "a baseline with no @piece line is not a pass while the repos still hold signing code" 2 'NEW|baseline' --baseline "$bl/no-piece.tsv" --expect 0
+check "a listed repo that was not scanned (not there) is not a pass" 2 'ghost-repo' --baseline "$bl/ghost-repo.tsv"
+check "a listed repo name that is a glob is refused, not expanded" 2 'baseline' --baseline "$bl/glob-repo.tsv"
+check "a blank @repo name is refused" 2 'baseline' --baseline "$bl/blank-repo.tsv"
+check "an @expect that is not a number is refused" 2 'baseline' --baseline "$bl/bad-expect.tsv"
+check "--expect that is not a number is refused" 2 'expect' --expect many
+
+# a repo with no signing code at all, scanned for real, genuinely finds none: the one legitimate empty result
+mkdir -p "$work/mini"; git init -q -b main "$work/mini/clean"
+git -C "$work/mini/clean" config user.email t@example.invalid; git -C "$work/mini/clean" config user.name selftest
+printf 'export const add = (a: number, b: number) => a + b;\n' > "$work/mini/clean/add.ts"; git -C "$work/mini/clean" add -A; git -C "$work/mini/clean" commit -q -m clean
+printf '@repo\tclean\n@expect\t0\n' > "$bl/mini.tsv"
+out=$("$here/check-one-signer.sh" --root "$work/mini" --baseline "$bl/mini.tsv" 2>&1); got=$?; total=$((total+1))
+if [ "$got" = 0 ] && printf '%s\n' "$out" | grep -q 'pieces outside agent-sign: 0'; then echo "PASS  a scanned repo that really holds nothing gives 0 with no @piece line"; else echo "FAIL  clean repo, no @piece (exit $got)"; printf '%s\n' "$out" | tail -6 | sed 's/^/        /'; fails=$((fails+1)); fi
+printf 'export const s = (k: CryptoKey, m: Uint8Array) => crypto.subtle.sign("Ed25519", k, m);\n' > "$work/mini/clean/sign.ts"; git -C "$work/mini/clean" add -A; git -C "$work/mini/clean" commit -q -m "a signer"
+out=$("$here/check-one-signer.sh" --root "$work/mini" --baseline "$bl/mini.tsv" 2>&1); got=$?; total=$((total+1))
+if [ "$got" = 2 ] && printf '%s\n' "$out" | grep -q 'clean/sign.ts'; then echo "PASS  the same repo with a signer and no @piece line fails (NEW)"; else echo "FAIL  signer with no @piece (exit $got)"; fails=$((fails+1)); fi
+
 echo
 echo "check-one-signer selftest: $((total-fails)) of $total passed"
 [ "$fails" = 0 ]
