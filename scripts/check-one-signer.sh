@@ -46,10 +46,13 @@
 #              plan does not list.
 #   --expect   the number of pieces the run must find (default: the baseline's
 #              @expect; 0 is the goal at the end)
-# Exit: 0 count matches and nothing NEW; 1 count differs; 2 something NEW or a
-# repo/ref could not be read.
+# Exit: 0 count matches and nothing NEW; 1 count differs; 2 something NEW, a
+# repo/ref could not be read or scanned, or the baseline is unusable (no @repo, no
+# @expect, a non-numeric one, or no @piece while code still matches). A baseline that
+# says nothing is never a pass.
 # Works with bash 3.2 (macOS) and 5; needs git with PCRE (git grep -P).
 set -u
+set -f   # no globbing: a name from the baseline is never expanded into file names
 tab=$(printf '\t')
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -79,8 +82,24 @@ repo_paths=$(printf '%s\n' "$repo_paths" | awk -F'\t' 'NF==2 && $1!="" {print}')
 [ -f "$baseline" ] || { echo "check-one-signer: no baseline at $baseline" >&2; exit 2; }
 
 # ---- the baseline ----
-base_repos=$(awk -F'\t' '$1=="@repo" {print $2}' "$baseline")
-[ -n "$expect" ] || expect=$(awk -F'\t' '$1=="@expect" {print $2}' "$baseline")
+# A baseline that says nothing must never read as a pass: without it the count of 0 means nothing was looked at.
+baseline_unusable() { echo "check-one-signer: the baseline $baseline is unusable: $1" >&2; echo "RESULT: baseline unusable; nothing was measured" >&2; exit 2; }
+base_repos=$(awk -F'\t' '$1=="@repo" {print $2 "|"}' "$baseline")        # "|" keeps a blank name visible
+[ -n "$base_repos" ] || baseline_unusable "it lists no repo (@repo line)"
+for r in $(printf '%s\n' "$base_repos" | sed 's/|$//' | sed 's/^$/<blank>/'); do
+  printf '%s\n' "$r" | grep -Eq '^[A-Za-z0-9._-]+$' || baseline_unusable "it lists a repo named '$r'; names are letters, digits, . _ - only"
+done
+base_repos=$(printf '%s\n' "$base_repos" | sed 's/|$//')
+n_expect=$(awk -F'\t' '$1=="@expect"' "$baseline" | wc -l | tr -d ' ')
+[ "$n_expect" = 1 ] || baseline_unusable "it has $n_expect @expect lines; it needs exactly one"
+base_expect=$(awk -F'\t' '$1=="@expect" {print $2}' "$baseline")
+printf '%s\n' "$base_expect" | grep -Eq '^[0-9]+$' || baseline_unusable "its @expect is '$base_expect', not a whole number"
+n_pieces=$(awk -F'\t' '$1=="@piece"' "$baseline" | wc -l | tr -d ' ')
+if [ -n "$expect" ]; then
+  printf '%s\n' "$expect" | grep -Eq '^[0-9]+$' || { echo "check-one-signer: --expect must be a whole number, not '$expect'" >&2; exit 2; }
+else
+  expect=$base_expect
+fi
 webauthn_libs=$(awk -F'\t' '$1=="@webauthn-libs" {print $2}' "$baseline")
 all_repos=$(printf '%s\n' "$base_repos"; printf '%s\n' "$repo_paths" | cut -f1)
 all_repos=$(printf '%s\n' "$all_repos" | awk 'NF && !seen[$0]++')
@@ -105,6 +124,7 @@ tmp=$(mktemp -d "${TMPDIR:-/tmp}/one-signer.XXXXXX") || exit 2
 trap 'rm -rf "$tmp"' EXIT
 : > "$tmp/hits"       # family<TAB>repo<TAB>path
 unreadable=0
+scanned=""
 
 # git grep exits 0 (found), 1 (nothing found) or 2+ (it failed). A failure must never read as
 # "nothing found", or a broken run would look like progress: it stops the run with exit 2.
@@ -136,6 +156,7 @@ for name in $all_repos; do
   # a non-test file importing from a test directory
   # shellcheck disable=SC2086
   grep_files "$dir" T -I -l -P -e "$T_PAT" "$ref" -- $LANG_SPECS $EXCLUDES
+  [ "$unreadable" = 0 ] && scanned="$scanned $name "
 done
 # T hits in test files themselves are expected; drop them
 if [ -s "$tmp/hits" ]; then
@@ -145,6 +166,10 @@ if [ -s "$tmp/hits" ]; then
   done < "$tmp/hits" > "$tmp/hits2"; mv "$tmp/hits2" "$tmp/hits"
 fi
 [ "$unreadable" = 0 ] || { echo "RESULT: a repo, ref or search could not be read; the count is not trustworthy" >&2; exit 2; }
+# every repo the baseline lists must really have been scanned
+for r in $base_repos; do
+  case "$scanned" in *" $r "*) ;; *) echo "check-one-signer: $r is listed in the baseline and was not scanned; the count is not trustworthy" >&2; echo "RESULT: a listed repo was not scanned" >&2; exit 2;; esac
+done
 
 # one line per file: repo, path, families
 sort -u "$tmp/hits" | awk -F'\t' '{k=$2 FS $3; f[k]=f[k] $1} END {for (k in f) print k FS f[k]}' | sort > "$tmp/files"
@@ -157,6 +182,14 @@ done < "$tmp/files"
 
 # baseline rows: repo path class piece note
 awk -F'\t' '$1 !~ /^(#|@)/ && NF>=4 {print $1 FS $2 FS $3 FS $4}' "$baseline" | sort > "$tmp/rows"
+
+# ---- a baseline with no @piece line may only describe a world where nothing matches ----
+if [ "$n_pieces" = 0 ] && [ -s "$tmp/prod" ]; then
+  echo "check-one-signer: the baseline $baseline lists no piece (@piece line), yet $(wc -l < "$tmp/prod" | tr -d ' ') file(s) still match:" >&2
+  awk -F'\t' '{print "  " $1 "/" $2 " [" $3 "]"}' "$tmp/prod" >&2
+  echo "RESULT: baseline unusable (names no piece but code matches); nothing was measured" >&2
+  exit 2
+fi
 
 # ---- NEW: a hit that is not in the baseline ----
 : > "$tmp/new"
