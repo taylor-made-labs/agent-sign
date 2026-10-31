@@ -122,6 +122,10 @@ struct World {
     signer_log: PathBuf,
     auth_log: PathBuf,
     service: Option<Child>,
+    /// The principal each token from [`World::token`] was issued for, so
+    /// [`World::sign`] can name it as the commit's committer.
+    /// DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026).
+    token_principals: std::cell::RefCell<std::collections::HashMap<String, String>>,
 }
 
 impl Drop for World {
@@ -197,6 +201,7 @@ impl World {
             real_git,
             ssh_keygen,
             service: None,
+            token_principals: Default::default(),
             _dir: dir,
         };
         world.write_person_setup(signer, config);
@@ -505,7 +510,16 @@ impl World {
 
     fn token(&self, request: Request) -> String {
         match self.ask(&request) {
-            Response::TokenIssued { token } => token,
+            Response::TokenIssued { token } => {
+                if let Request::IssueIdentifiedToken { identity, .. }
+                | Request::IssueRunToken { identity, .. } = &request
+                {
+                    self.token_principals
+                        .borrow_mut()
+                        .insert(token.clone(), identity.principal.clone());
+                }
+                token
+            }
             other => panic!("no token for {request:?}: {other:?}"),
         }
     }
@@ -521,9 +535,20 @@ impl World {
         // 30 Oct 2026): the service signs only a committer date inside the
         // signing certificate's window, so the fixture is dated now (it was
         // the fixed 1700000000).
+        //
+        // DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs
+        // only a commit whose one committer is the token's principal, so the
+        // committer is the principal the token was issued for (it was
+        // "Fixture <fixture@example.invalid>" for every token).
         let now = agent_sign::agents_ca::now_secs();
+        let committer = self
+            .token_principals
+            .borrow()
+            .get(token)
+            .map(|p| format!("Agent <{p}>"))
+            .unwrap_or_else(|| "Fixture <fixture@example.invalid>".to_string());
         let buffer = format!(
-            "tree {}\nparent {}\nauthor Fixture <fixture@example.invalid> {now} +0000\ncommitter Fixture <fixture@example.invalid> {now} +0000\n\ntest: token fixture\n",
+            "tree {}\nparent {}\nauthor Fixture <fixture@example.invalid> {now} +0000\ncommitter {committer} {now} +0000\n\ntest: token fixture\n",
             tree.trim(),
             parent.trim()
         );

@@ -164,8 +164,15 @@ impl World {
         // signing certificate's window, so the committer date is now (it was
         // the fixed 1700000000); the author date stays old, as a replayed
         // commit's would.
+        //
+        // DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs
+        // only a commit whose one committer is the token's principal, so the
+        // committer is the agent `token` issues for (it was "Fixture
+        // <fixture@example.invalid>").
         let now = agent_sign::agents_ca::now_secs();
-        format!("tree {tree}\nparent {parent}\nauthor Original Author <original@example.invalid> 1700000000 +0000\ncommitter Fixture <fixture@example.invalid> {now} +0000\n\n{message}\n").into_bytes()
+        let agent = AgentIdentity::new("fixture-agent", "Fixture Agent", Some("security-boundary"));
+        let committer = format!("{} <{}>", agent.name, agent.principal);
+        format!("tree {tree}\nparent {parent}\nauthor Original Author <original@example.invalid> 1700000000 +0000\ncommitter {committer} {now} +0000\n\n{message}\n").into_bytes()
     }
     fn sign(&self, token: &str, candidate: &[u8]) -> Response {
         self.ask(Request::SignCommit {

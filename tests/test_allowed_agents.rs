@@ -849,18 +849,23 @@ impl World {
     /// (author timestamp `author_ts`), with `token`, for `repo` on `branch`.
     /// The tree and parent are the repository's own `HEAD`, so the buffer
     /// passes the service's candidate checks and only the date can differ.
+    ///
+    /// DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs only a
+    /// commit whose one committer is the token's principal, so the committer
+    /// is `principal`, the token's (it was "Fixture <fixture@example.invalid>").
     fn sign_dated(
         &self,
         token: &str,
         repo: &str,
         branch: &str,
+        principal: &str,
         author_ts: u64,
         committer_ts: u64,
     ) -> Response {
         let tree = self.git_ok(Path::new(repo), &["rev-parse", "HEAD^{tree}"]);
         let parent = self.git_ok(Path::new(repo), &["rev-parse", "HEAD"]);
         let buffer = format!(
-            "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.invalid> {author_ts} +0000\ncommitter Fixture <fixture@example.invalid> {committer_ts} +0000\n\ntest: dated fixture\n"
+            "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.invalid> {author_ts} +0000\ncommitter Claude Code <{principal}> {committer_ts} +0000\n\ntest: dated fixture\n"
         );
         self.ask_raw(serde_json::json!({
             "type": "SignCommit",
@@ -920,7 +925,7 @@ fn the_service_refuses_to_sign_a_commit_dated_outside_the_certificates_window() 
     ];
     for (what, author_ts, committer_ts, signed) in cases {
         let token = w.fresh_token(&repo, &who);
-        let answer = w.sign_dated(&token, &repo, "work", author_ts, committer_ts);
+        let answer = w.sign_dated(&token, &repo, "work", &who, author_ts, committer_ts);
         match (signed, &answer) {
             (true, Response::Signed { .. }) | (false, Response::Error { .. }) => {}
             _ => panic!(

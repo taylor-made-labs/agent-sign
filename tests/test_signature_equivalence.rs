@@ -44,12 +44,19 @@ const BUFFER: &[u8] = b"tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor Ag
 /// 2026): the service signs only a commit whose committer date lies inside
 /// the signing certificate's window, so the programs sign this; the library's
 /// golden signature is still over the unchanged [`BUFFER`].
+///
+/// DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs a token's
+/// commit only when its one committer is the token's principal, since a Good
+/// agent signature on a commit naming the person as committer reads as the
+/// person's. So the programs' buffer names the golden agent as committer (it
+/// named "Taylor <person@example.com>").
 fn program_buffer() -> Vec<u8> {
     let now = agent_sign::agents_ca::now_secs();
+    let agent = golden_agent();
     String::from_utf8_lossy(BUFFER)
         .replace(
             "committer Taylor <person@example.com> 1700000000",
-            &format!("committer Taylor <person@example.com> {now}"),
+            &format!("committer {} <{}> {now}", agent.name, agent.principal),
         )
         .into_bytes()
 }

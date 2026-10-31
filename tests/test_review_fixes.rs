@@ -552,12 +552,18 @@ impl World {
     /// `SignCommit` for a buffer whose committer timestamp is `committer_ts`.
     /// The tree and parent are the repository's own `HEAD`, so the buffer
     /// passes the service's candidate checks and only the date can differ.
+    ///
+    /// DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs only a
+    /// commit whose one committer is the token's principal, so the committer
+    /// is [`SESSION`]'s Claude Code, the identity every token used here is
+    /// issued for (it was "Fixture <fixture@example.invalid>").
     fn sign_dated(&self, token: &str, repo: &str, committer_ts: u64) -> Response {
         let tree = self.git_ok(Path::new(repo), &["rev-parse", "HEAD^{tree}"]);
         let parent = self.git_ok(Path::new(repo), &["rev-parse", "HEAD"]);
         let t = now();
+        let principal = principal_of("claude-code", SESSION, "agents.local");
         let buffer = format!(
-            "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.invalid> {t} +0000\ncommitter Fixture <fixture@example.invalid> {committer_ts} +0000\n\ntest: dated fixture\n"
+            "tree {tree}\nparent {parent}\nauthor Fixture <fixture@example.invalid> {t} +0000\ncommitter Claude Code <{principal}> {committer_ts} +0000\n\ntest: dated fixture\n"
         );
         self.ask_raw(serde_json::json!({
             "type": "SignCommit",

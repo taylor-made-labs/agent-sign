@@ -347,11 +347,16 @@ fn a_forged_or_reused_token_signs_nothing() {
     // 2026): the service signs only a committer date inside the signing
     // certificate's window, so the fixture is dated now (it was the fixed
     // 1700000000, Nov 2023).
+    // DELIBERATE EVAL CHANGE (caller identity, P2, 31 Oct 2026): the service signs only a
+    // commit whose one committer is the token's principal, so the committer
+    // is the token's agent (it was "Fixture <fixture@example.invalid>").
     let now = agent_sign::agents_ca::now_secs();
+    let agent = agent_sign::attribution::AgentIdentity::new("codex", "Codex", Some("t"));
     let candidate = format!(
-        "tree {}\nparent {}\nauthor Fixture <fixture@example.invalid> {now} +0000\ncommitter Fixture <fixture@example.invalid> {now} +0000\n\ntest: one-use fixture\n",
+        "tree {}\nparent {}\nauthor Fixture <fixture@example.invalid> {now} +0000\ncommitter Codex <{}> {now} +0000\n\ntest: one-use fixture\n",
         String::from_utf8_lossy(&tree.stdout).trim(),
-        String::from_utf8_lossy(&parent.stdout).trim()
+        String::from_utf8_lossy(&parent.stdout).trim(),
+        agent.principal
     );
     let buffer = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
