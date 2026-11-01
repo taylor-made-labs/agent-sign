@@ -4,7 +4,11 @@
 # which all share that prefix); installed, it would let anything that can
 # set an environment variable approve its own leases. The same builds can be
 # told to fail their read of the machine's accounts (AGENT_SIGN_TEST_ACCOUNTS),
-# which no installed service may have either. The code that reads them
+# or to look for the system config somewhere other than
+# /etc/agent-sign/system.toml (AGENT_SIGN_TEST_SYSTEM_CONFIG), which no
+# installed program may have either: the second would let anything that can
+# set an environment variable turn system mode's refusal of one-account
+# launches off. The code that reads them
 # is compiled out of normal builds, and the build refuses to produce such a
 # program in an optimized profile, but the installer checks anyway because it
 # installs programs that already exist.
@@ -16,7 +20,7 @@ dir="$1"
 status=0
 for name in agent-signd agent-sign agent-ssh-sign agent-git; do
     [ -f "$dir/$name" ] || continue
-    if grep -aq -e 'AGENT_SIGN_TEST_AUTH' -e 'AGENT_SIGN_TEST_ACCOUNTS' "$dir/$name"; then
+    if grep -aq -e 'AGENT_SIGN_TEST_AUTH' -e 'AGENT_SIGN_TEST_ACCOUNTS' -e 'AGENT_SIGN_TEST_SYSTEM_CONFIG' "$dir/$name"; then
         echo "Refusing to install: $dir/$name is a test build (it contains a stand-in for the device owner). Rebuild with: cargo build --release --locked" >&2
         status=1
     fi

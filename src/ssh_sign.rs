@@ -17,6 +17,11 @@
 //! branch the git run is writing ([`crate::git_place`]), and refuses a
 //! signature for anywhere other than the token's.
 //!
+//! In a session `agent-sign launch` started, the request goes over the
+//! session's channel ([`crate::session`]): the service then knows which
+//! session asks from the channel itself, and the token (bound to that
+//! session) signs nowhere else.
+//!
 //! It lives in the library so that `agent-ssh-sign` and `agent-sign` (which
 //! also accepts git's signing arguments, as it always has) run exactly the
 //! same code.
@@ -30,7 +35,7 @@ use base64::Engine;
 
 use crate::config::Config;
 use crate::multiplexer::{Multiplexer, SigningAction};
-use crate::protocol::{Request, Response, client_socket_path, send_request};
+use crate::protocol::{Request, Response, ask_service, service_place};
 
 /// Environment variable carrying the single-use token from the git wrapper to
 /// the signing program.
@@ -213,7 +218,6 @@ fn sign_with_agent_daemon(args: &[String], token: &str) -> ExitCode {
     };
 
     let buffer_b64 = base64::engine::general_purpose::STANDARD.encode(&buffer);
-    let socket_path = client_socket_path();
 
     // Where this git run is writing, asked of the real git from git's own
     // folder and environment (git runs its signing program there), so the
@@ -237,12 +241,15 @@ fn sign_with_agent_daemon(args: &[String], token: &str) -> ExitCode {
         branch,
     };
 
-    let resp = match send_request(&socket_path, &req) {
+    // In a launched session the request goes over the session's own channel,
+    // where the service knows the session without being told (see
+    // `crate::session`); otherwise to the service's socket.
+    let resp = match ask_service(&req) {
         Ok(r) => r,
         Err(e) => {
             eprintln!(
                 "[agent-ssh-sign] Failed to communicate with the agent-sign service at {}: {}",
-                socket_path.display(),
+                service_place(),
                 e
             );
             eprintln!("[agent-ssh-sign] Ensure `agent-signd` is running.");

@@ -117,6 +117,18 @@ pub enum Request {
         repo: String,
         branch: String,
     },
+    /// Starts a launched session for `agent` (a display name or a slug, as
+    /// `AGENT_SIGN_AGENT_NAME` takes them): sent by `agent-sign launch`
+    /// only. The service makes the session's id and principal, and answers
+    /// [`Response::SessionStarted`] with the session's channel attached
+    /// (`SCM_RIGHTS`; see [`crate::session`]). The connection it came on is
+    /// the session's registration: the session ends when it closes.
+    LaunchSession {
+        agent: String,
+    },
+    /// Who this launched session is: answered [`Response::SessionIdentity`]
+    /// only on a stream that came in over a session's channel.
+    SessionIdentity,
     GetStatus {
         repo: String,
     },
@@ -179,6 +191,17 @@ pub enum Response {
     PendingList {
         pending: Vec<PendingInfo>,
     },
+    /// A launched session started: its principal and the id the service
+    /// made for it. Its channel comes attached to this answer.
+    SessionStarted {
+        principal: String,
+        session: String,
+    },
+    /// The identity of the launched session whose channel the request came
+    /// in on.
+    SessionIdentity {
+        identity: AgentIdentity,
+    },
     Success,
     Error {
         message: String,
@@ -231,7 +254,7 @@ pub fn send_request(
 /// yet (the moments a restart leaves), for up to `wait`. Any other error, or
 /// one that outlasts the wait, is returned as is: a service that doesn't come
 /// back still fails the commit.
-fn connect_waiting(socket_path: &Path, wait: Duration) -> std::io::Result<UnixStream> {
+pub fn connect_waiting(socket_path: &Path, wait: Duration) -> std::io::Result<UnixStream> {
     let start = Instant::now();
     loop {
         match UnixStream::connect(socket_path) {
@@ -255,7 +278,17 @@ pub fn send_request_waiting(
     req: &Request,
     wait: Duration,
 ) -> Result<Response, Box<dyn std::error::Error>> {
-    let mut stream = connect_waiting(socket_path, wait)?;
+    let stream = connect_waiting(socket_path, wait)?;
+    request_on(stream, req)
+}
+
+/// Sends one request on an open `stream` and reads the answer: the
+/// service's socket, or a launched session's private stream
+/// ([`crate::session::Channel::open_stream`]).
+pub fn request_on(
+    mut stream: UnixStream,
+    req: &Request,
+) -> Result<Response, Box<dyn std::error::Error>> {
     let mut serialized = serde_json::to_string(req)?;
     serialized.push('\n');
     stream.write_all(serialized.as_bytes())?;
@@ -271,6 +304,26 @@ pub fn send_request_waiting(
 
     let resp: Response = serde_json::from_str(&line)?;
     Ok(resp)
+}
+
+/// Asks the service: over this process's launched session's channel when it
+/// has one ([`crate::session::Channel::from_env`]), so the service knows the
+/// session from the channel, never from the request; otherwise on the
+/// service's socket ([`client_socket_path`]).
+pub fn ask_service(req: &Request) -> Result<Response, Box<dyn std::error::Error>> {
+    match crate::session::Channel::from_env() {
+        Some(channel) => channel.ask(req),
+        None => send_request(&client_socket_path(), req),
+    }
+}
+
+/// Where [`ask_service`] asks, for messages: the session's channel, or the
+/// socket's path.
+pub fn service_place() -> String {
+    match crate::session::Channel::from_env() {
+        Some(channel) => format!("this session's channel (descriptor {})", channel.fd()),
+        None => client_socket_path().display().to_string(),
+    }
 }
 
 pub fn send_response(

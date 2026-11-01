@@ -19,6 +19,14 @@
 //! 28 Oct 2026). Before, it was signed as an "unidentified agent", which put
 //! an agent's name on the person's own commits.
 //!
+//! **In a launched session** (`agent-sign launch`, with a valid channel in
+//! `AGENT_SIGN_CHANNEL_FD`: see `agent_sign::session`), every command is
+//! the agent's, terminal or not, and its identity is the one the service
+//! gave the session (`SessionIdentity`), asked over the channel: agent marks
+//! and `AGENT_SIGN_AGENT_NAME` change nothing. Every request goes over the
+//! channel, and the channel's descriptor stays open into git, so the signing
+//! program git starts asks over it too.
+//!
 //! An agent's principal is in this machine's agents' domain: the wrapper
 //! reads `[identity] machine` from the user's own config (only that file,
 //! and without running git: see `agent_identity_here`), and refuses an
@@ -36,7 +44,8 @@ use agent_sign::config::Config;
 use agent_sign::interceptor::CommandInterceptor;
 use agent_sign::lease::branch_matches_blocked;
 use agent_sign::paths;
-use agent_sign::protocol::{Request, Response, client_socket_path, send_request};
+use agent_sign::protocol::{Request, Response, ask_service, service_place};
+use agent_sign::session::Channel;
 use agent_sign::ssh_sign::EVENT_TOKEN_VAR;
 
 /// How many wrappers deep a run may go before the wrapper stops. A git run
@@ -84,12 +93,14 @@ fn main() -> ExitCode {
     // wrapper's own mark (AGENT_RUN_VAR) doesn't count here: it reaches
     // whatever git starts, such as an editor, and a terminal opened from that
     // later is still the person's. Only the signing program reads it.
-    let is_interactive_human = agent_sign::attribution::is_persons_own_commit(
-        std::io::stdin().is_terminal(),
-        std::io::stdout().is_terminal(),
-        paths::env_var_os("FORCE").is_some() || paths::env_var_os("SESSION").is_some(),
-        agent_sign::attribution::agent_mark_present_with(|k| env::var(k).ok()),
-    );
+    let in_session = Channel::from_env().is_some();
+    let is_interactive_human = !in_session
+        && agent_sign::attribution::is_persons_own_commit(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            paths::env_var_os("FORCE").is_some() || paths::env_var_os("SESSION").is_some(),
+            agent_sign::attribution::agent_mark_present_with(|k| env::var(k).ok()),
+        );
 
     if !decision.is_commit {
         if is_interactive_human {
@@ -493,6 +504,22 @@ fn exec_for_agent(
 /// domain. Only the user's file is read, never a repository's, and no git
 /// runs (the hot path of every agent commit).
 fn agent_identity_here() -> Result<Option<AgentIdentity>, String> {
+    // A launched session is who the service says it is, whatever its
+    // environment claims.
+    if let Some(channel) = Channel::from_env() {
+        return match channel.ask(&Request::SessionIdentity) {
+            Ok(Response::SessionIdentity { identity }) => Ok(Some(identity)),
+            Ok(Response::Error { message }) => Err(format!(
+                "the agent-sign service didn't say who this launched session is: {message}"
+            )),
+            Ok(other) => Err(format!(
+                "unexpected answer to the session identity request: {other:?}"
+            )),
+            Err(e) => Err(format!(
+                "the agent-sign service didn't say who this launched session is ({e})"
+            )),
+        };
+    }
     let Some(identity) = agent_sign::attribution::identify_agent() else {
         return Ok(None);
     };
@@ -565,11 +592,10 @@ fn protected(branch: &str) -> String {
 /// A lease (granted without asking unless `approval = "device-owner"`) and
 /// then a run token for `identity` in `repo` on `branch`.
 fn run_token(repo: &str, branch: &str, identity: &AgentIdentity) -> Result<String, String> {
-    let socket_path = client_socket_path();
     let unreachable = |e: Box<dyn std::error::Error>| {
         format!(
             "the agent-sign service at {} didn't answer ({e})",
-            socket_path.display()
+            service_place()
         )
     };
     let lease = Request::RequestLease {
@@ -578,7 +604,7 @@ fn run_token(repo: &str, branch: &str, identity: &AgentIdentity) -> Result<Strin
         intent: format!("git run by {}", identity.principal),
         duration_secs: Some(7200),
     };
-    match send_request(&socket_path, &lease).map_err(unreachable)? {
+    match ask_service(&lease).map_err(unreachable)? {
         Response::LeaseGranted { .. } => {}
         Response::Error { message } => return Err(message),
         other => return Err(format!("unexpected answer to the lease request: {other:?}")),
@@ -588,7 +614,7 @@ fn run_token(repo: &str, branch: &str, identity: &AgentIdentity) -> Result<Strin
         branch: branch.to_string(),
         identity: identity.clone(),
     };
-    match send_request(&socket_path, &run).map_err(unreachable)? {
+    match ask_service(&run).map_err(unreachable)? {
         Response::TokenIssued { token } => Ok(token),
         Response::Error { message } => Err(message),
         other => Err(format!("unexpected answer to the token request: {other:?}")),
@@ -772,8 +798,6 @@ fn handle_agent_commit(
         );
         return ExitCode::from(1);
     };
-    let socket_path = client_socket_path();
-
     let repo_path = Path::new(&repo);
     let config = match Config::try_load(Some(repo_path)) {
         Ok(config) => config,
@@ -805,7 +829,7 @@ fn handle_agent_commit(
         duration_secs: Some(7200),
     };
 
-    let lease_id = match send_request(&socket_path, &lease_req) {
+    let lease_id = match ask_service(&lease_req) {
         Ok(Response::LeaseGranted { lease_id, .. }) => lease_id,
         Ok(Response::Error { message }) => {
             eprintln!("[agent-git] No signing lease: {}", message);
@@ -814,7 +838,7 @@ fn handle_agent_commit(
         Err(e) => {
             eprintln!(
                 "[agent-git] Unable to connect to the agent-sign service at {}: {}",
-                socket_path.display(),
+                service_place(),
                 e
             );
             eprintln!("[agent-git] Hint: Start the service with `agent-signd`");
@@ -837,7 +861,7 @@ fn handle_agent_commit(
         identity: identity.clone(),
     };
 
-    let token = match send_request(&socket_path, &token_req) {
+    let token = match ask_service(&token_req) {
         Ok(Response::TokenIssued { token }) => token,
         Ok(Response::Error { message }) => {
             eprintln!("[agent-git] Token issuance failed: {}", message);
@@ -857,12 +881,17 @@ fn handle_agent_commit(
     let ssh_sign_bin = find_ssh_sign_bin();
     // Name the agent in its commits when it can be told (see KNOWN_AGENTS).
     let mut agent = config.agent;
-    let explicit = agent_sign::paths::env_var("AGENT_NAME").is_some();
-    agent.name = agent_sign::attribution::effective_agent_name(
-        &agent.name,
-        explicit,
-        agent_sign::attribution::detect_agent(),
-    );
+    if Channel::from_env().is_some() {
+        // A launched session's name is the service's, not its environment's.
+        agent.name = identity.name.clone();
+    } else {
+        let explicit = agent_sign::paths::env_var("AGENT_NAME").is_some();
+        agent.name = agent_sign::attribution::effective_agent_name(
+            &agent.name,
+            explicit,
+            agent_sign::attribution::detect_agent(),
+        );
+    }
     let attr_engine =
         AttributionEngine::new(config.attribution, agent, config.human).with_identity(identity);
     let attr_envs = attr_engine.compute_env_vars("commit");

@@ -50,10 +50,29 @@
 //! commitments check decides how many commits an agent makes. Before any
 //! lock is taken a request costs one signature check, so a flood of forged
 //! approvals costs only CPU.
+//!
+//! **Launched sessions** (`LaunchSession`, docs/caller-identity.md path 2,
+//! decision D4; `agent_sign::launch` and `agent_sign::session`): on Linux,
+//! `agent-sign launch` asks for a session on this socket, and only a caller
+//! running as this service's own account may (one-account mode; refused
+//! once a system config exists). The service makes the session's id and its
+//! principal (`<agent>.<8 hex>@<domain>`), after the same name rules as any
+//! token, and never one a session, an approval or the plain path has had:
+//! `~/.agent-sign/sessions.log` records every session's start and end, and
+//! is read at start. It answers with the session's channel attached, and
+//! serves every stream that comes in over that channel as the session
+//! ([`Caller::Session`]): such a stream's tokens are bound to the session's
+//! id, sign only on that session's channel, and get certificates whose
+//! attestation records the launcher. The connection the launcher asked on is
+//! the registration: when it closes, the session ends, its channel is shut,
+//! its tokens and key are dropped, and its id is never used again. The
+//! plain path (this socket) never gets a token for a launched session's
+//! principal.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -69,7 +88,7 @@ use agent_sign::approval::{
     Approval, Asked, BranchReach, MAX_PENDING_REQUESTS, RefusalBackoff, auth_reason, confirm,
     has_unsafe_display_chars, platform_authenticator,
 };
-use agent_sign::attestation::Attestation;
+use agent_sign::attestation::{Attestation, Isolation};
 use agent_sign::attribution::{AgentIdentity, IdentityPolicy};
 use agent_sign::commit_approval::{ApprovalStore, CommitmentsKey};
 use agent_sign::config::{ApprovalMode, Config};
@@ -146,6 +165,41 @@ struct DaemonState {
     /// When every lease's work was last checked, by a listing or the
     /// background sweep; the sweep waits [`WORK_SWEEP_INTERVAL`] from here.
     last_work_sweep: Instant,
+    /// The launched sessions in progress, by id.
+    sessions: HashMap<String, Arc<LiveSession>>,
+    /// Every principal a launched session has ever had (`sessions.log`,
+    /// read at start, and this run's): never drawn again, and never signed
+    /// by the plain path.
+    launched: HashSet<String>,
+    /// `~/.agent-sign/sessions.log`.
+    session_log: agent_sign::session::SessionLog,
+}
+
+/// A session agent-sign's launcher started (see the module documentation).
+struct LiveSession {
+    /// The id the service made for it.
+    id: String,
+    /// As whom it signs, the only identity it ever signs as.
+    identity: AgentIdentity,
+    /// What its certificates record: the launcher, its uid, its isolation.
+    attestation: Attestation,
+    /// The service's end of the session's channel.
+    channel: OwnedFd,
+    /// The launcher's uid.
+    uid: u32,
+    /// Set when the launcher's registration closed.
+    ended: AtomicBool,
+}
+
+/// Who is on the other end of a connection: decided by how it came in,
+/// never by what it says.
+#[derive(Clone)]
+enum Caller {
+    /// This service's socket: any process that can reach it, naming whom
+    /// it likes (today's plain path).
+    Plain,
+    /// A stream that came in over a launched session's channel.
+    Session(Arc<LiveSession>),
 }
 
 /// The approval path's settings and state (see the module documentation).
@@ -189,6 +243,11 @@ struct RunToken {
     branch: String,
     lease_id: String,
     issued: Instant,
+    /// The launched session the token was issued to, when it was: it then
+    /// signs only on that session's channel, while the session lasts.
+    session: Option<String>,
+    /// The session's attestation, which its certificate carries.
+    attestation: Option<Attestation>,
 }
 
 /// How long a single-use commit token can wait to be used.
@@ -510,6 +569,23 @@ fn run_daemon(
             })
         }
     };
+    // Every principal a launched session ever had, so none is drawn again.
+    // A log that can't be read stops the service: it couldn't keep that
+    // promise.
+    let session_log = agent_sign::session::SessionLog::in_state(&base_dir);
+    let launched: HashSet<String> = match session_log.principals() {
+        Ok(principals) => principals.into_iter().collect(),
+        Err(e) => {
+            eprintln!(
+                "[agent-signd] refusing to start: {} can't be read ({e}), so the service \
+                 couldn't tell which launched sessions' names were already used",
+                base_dir
+                    .join(agent_sign::session::SESSION_LOG_FILE)
+                    .display()
+            );
+            std::process::exit(1);
+        }
+    };
     let ca = start_authority(&base_dir, &mut state_lock)?;
 
     let socket_path = custom_socket
@@ -581,6 +657,9 @@ fn run_daemon(
         backoff: RefusalBackoff::new(refusal_backoff),
         approvals,
         last_work_sweep: Instant::now(),
+        sessions: HashMap::new(),
+        launched,
+        session_log,
     }));
 
     // Every lease's work, checked now and then, off any commit's path.
@@ -611,7 +690,7 @@ fn run_daemon(
             Ok(mut s) => {
                 let state_clone = Arc::clone(&state);
                 std::thread::spawn(move || {
-                    handle_client(&mut s, state_clone);
+                    handle_client(&mut s, state_clone, Caller::Plain);
                 });
             }
             Err(e) => {
@@ -623,7 +702,8 @@ fn run_daemon(
     Ok(())
 }
 
-fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
+/// Answers the one request on `stream`, from `caller`.
+fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>, caller: Caller) {
     let reader_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -651,8 +731,45 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
         }
     };
 
+    if let Caller::Session(session) = &caller {
+        if !session_live(&state, session) {
+            let _ = send_response(
+                stream,
+                &Response::Error {
+                    message: "this launched session has ended, so its channel is refused".into(),
+                },
+            );
+            return;
+        }
+        if !allowed_from_session(&request) {
+            let _ = send_response(
+                stream,
+                &Response::Error {
+                    message: "a launched session's channel takes only its own commits' requests"
+                        .into(),
+                },
+            );
+            return;
+        }
+    }
+
     let response = match request {
         Request::Ping => Response::Pong,
+        Request::LaunchSession { agent } => {
+            // The connection stays open as the session's registration.
+            launch_session(stream, &state, &agent);
+            return;
+        }
+        Request::SessionIdentity => match &caller {
+            Caller::Session(session) => Response::SessionIdentity {
+                identity: session.identity.clone(),
+            },
+            Caller::Plain => Response::Error {
+                message: "not a launched session: only a stream over a session's own channel \
+                          has a session identity"
+                    .into(),
+            },
+        },
         Request::RequestLease {
             repo,
             branch,
@@ -837,19 +954,19 @@ fn handle_client(stream: &mut UnixStream, state: Arc<Mutex<DaemonState>>) {
             repo,
             branch,
             identity,
-        } => issue_token(&state, repo, branch, identity, false),
+        } => issue_token(&state, repo, branch, identity, false, &caller),
         Request::IssueRunToken {
             repo,
             branch,
             identity,
-        } => issue_token(&state, repo, branch, identity, true),
+        } => issue_token(&state, repo, branch, identity, true, &caller),
         Request::SignCommit {
             token,
             buffer_b64,
             repo,
             branch,
         } => {
-            match sign_candidate(&state, &token, &buffer_b64, repo, branch) {
+            match sign_candidate(&state, &token, &buffer_b64, repo, branch, &caller) {
                 Ok(signature_pem) => Response::Signed { signature_pem },
                 Err(message) => Response::Error { message },
             }
@@ -994,8 +1111,18 @@ fn consume_signature_token(
     token: &str,
     repo: Option<String>,
     branch: Option<String>,
+    caller: &Caller,
 ) -> Result<(RunToken, bool), String> {
     prune_tokens(st);
+    // Who may use the token is checked before a single-use one is burned,
+    // so a process that captured a session's token can't spoil it either.
+    let held = st
+        .valid_tokens
+        .get(token)
+        .map(|(_, terms)| terms)
+        .or_else(|| st.run_tokens.get(token))
+        .ok_or("Invalid, expired, or already consumed AGENT_EVENT_TOKEN")?;
+    token_fits_caller(held, caller, &st.sessions)?;
     let (terms, run) = match st.valid_tokens.remove(token) {
         Some((_, terms)) => (terms, false),
         None => match st.run_tokens.get(token) {
@@ -1012,17 +1139,48 @@ fn consume_signature_token(
     Ok((terms, run))
 }
 
+/// Whether `caller` may use a token with these `terms`: a launched
+/// session's token only on that session's own channel while the session
+/// lasts (bound to the session's id, not to the stream it was issued on: the
+/// signing program asks on a stream of its own), and a plain token only on
+/// the plain path.
+fn token_fits_caller(
+    terms: &RunToken,
+    caller: &Caller,
+    sessions: &HashMap<String, Arc<LiveSession>>,
+) -> Result<(), String> {
+    match (&terms.session, caller) {
+        (None, Caller::Plain) => Ok(()),
+        (Some(id), Caller::Session(session))
+            if *id == session.id
+                && !session.ended.load(Ordering::SeqCst)
+                && sessions.contains_key(id) =>
+        {
+            Ok(())
+        }
+        (Some(_), _) => Err(
+            "this token belongs to a launched session: it signs only on that session's own \
+             channel, while the session lasts"
+                .into(),
+        ),
+        (None, Caller::Session(_)) => {
+            Err("a launched session signs only with tokens issued on its own channel".into())
+        }
+    }
+}
+
 fn sign_candidate(
     state: &Arc<Mutex<DaemonState>>,
     token: &str,
     encoded: &str,
     repo: Option<String>,
     branch: Option<String>,
+    caller: &Caller,
 ) -> Result<String, String> {
     // Burn a one-use token even when candidate/config checking refuses it.
     let (terms, run, selected_config) = {
         let mut st = state.lock().unwrap();
-        let (terms, run) = consume_signature_token(&mut st, token, repo, branch)?;
+        let (terms, run) = consume_signature_token(&mut st, token, repo, branch, caller)?;
         (terms, run, st.config_file.clone())
     };
     let buffer = base64::engine::general_purpose::STANDARD
@@ -1077,10 +1235,22 @@ fn sign_candidate(
     if lease.id != terms.lease_id {
         return Err("the original signing lease was revoked or replaced".into());
     }
+    if let Some(id) = &terms.session
+        && !st.sessions.contains_key(id)
+    {
+        return Err("the launched session ended before its commit was signed".into());
+    }
     let st = &mut *st;
-    let signer = st
-        .signers
-        .signer_for(st.ca.as_ref(), &terms.identity.principal)?;
+    let signer = match &terms.attestation {
+        Some(attestation) => st.signers.signer_for_attested(
+            st.ca.as_ref(),
+            &terms.identity.principal,
+            attestation,
+        )?,
+        None => st
+            .signers
+            .signer_for(st.ca.as_ref(), &terms.identity.principal)?,
+    };
     signer.check_commit_date(&buffer)?;
     // Recorded as a use of the lease (its commit count and idle clock) only
     // now, once nothing can refuse the signature: a commit refused for its
@@ -1211,6 +1381,12 @@ fn sign_approved(
              this run, so an approval can't name it too"
         ));
     }
+    if st.launched.contains(principal) {
+        return Err(format!(
+            "approval refused: {principal} is a launched session's name, so an approval can't \
+             name it too"
+        ));
+    }
     let st = &mut *st;
     let path = st.approvals.as_mut().ok_or("the approval path is off")?;
     if path.store.is_used(&approved.approval.nonce) {
@@ -1250,7 +1426,21 @@ fn issue_token(
     branch: String,
     identity: AgentIdentity,
     run: bool,
+    caller: &Caller,
 ) -> Response {
+    // A launched session signs as itself, and only as itself: the identity
+    // it names must be the one the service gave it.
+    if let Caller::Session(session) = caller
+        && identity != session.identity
+    {
+        return Response::Error {
+            message: format!(
+                "agent identity refused: a launched session signs only as itself ({}), and this \
+                 request named {}",
+                session.identity.principal, identity.principal
+            ),
+        };
+    }
     let policy = state.lock().unwrap().identity.clone();
     if let Err(message) = policy.check(&identity) {
         return Response::Error { message };
@@ -1286,6 +1476,21 @@ fn issue_token(
             ),
         };
     }
+    // A launched session's name is that session's alone: the plain path,
+    // where the caller names itself, never signs as it.
+    if matches!(caller, Caller::Plain) && st.launched.contains(&identity.principal) {
+        return Response::Error {
+            message: format!(
+                "agent identity refused: {} is a launched session's name, so only that session, \
+                 through its own channel, signs as it",
+                identity.principal
+            ),
+        };
+    }
+    let (session, attestation) = match caller {
+        Caller::Session(s) => (Some(s.id.clone()), Some(s.attestation.clone())),
+        Caller::Plain => (None, None),
+    };
     let issued = if run {
         st.lease_engine.issue_run_token(&repo, &branch)
     } else {
@@ -1313,6 +1518,8 @@ fn issue_token(
                 branch,
                 lease_id,
                 issued: Instant::now(),
+                session,
+                attestation,
             };
             if run {
                 st.run_tokens.insert(token.clone(), terms);
@@ -1324,6 +1531,272 @@ fn issue_token(
         }
         Err(e) => Response::Error { message: e },
     }
+}
+
+/// Whether a launched session is still in progress.
+fn session_live(state: &Arc<Mutex<DaemonState>>, session: &LiveSession) -> bool {
+    !session.ended.load(Ordering::SeqCst)
+        && state.lock().unwrap().sessions.contains_key(&session.id)
+}
+
+/// What a launched session's channel takes: its own commits' requests.
+/// Leases are listed, revoked and denied by the person, on the service's
+/// socket, never from inside a session.
+fn allowed_from_session(request: &Request) -> bool {
+    matches!(
+        request,
+        Request::Ping
+            | Request::SessionIdentity
+            | Request::RequestLease { .. }
+            | Request::IssueIdentifiedToken { .. }
+            | Request::IssueRunToken { .. }
+            | Request::SignCommit { .. }
+            | Request::SignApproved { .. }
+            | Request::GetStatus { .. }
+    )
+}
+
+/// Refuses a `LaunchSession` on `stream`, saying why, in the log too.
+fn refuse_session(stream: &mut UnixStream, message: String) {
+    eprintln!("[agent-signd] Refused to launch a session: {message}");
+    let _ = send_response(stream, &Response::Error { message });
+}
+
+/// Starts a launched session for `agent` (see the module documentation),
+/// answers with its channel attached, serves the channel, and holds the
+/// session until the launcher's registration (`stream`) closes. Off Linux
+/// there are no PID namespaces to keep a session apart from other processes
+/// (see `agent_sign::launch`), so no session is started there.
+fn launch_session(stream: &mut UnixStream, state: &Arc<Mutex<DaemonState>>, agent: &str) {
+    if cfg!(not(target_os = "linux")) {
+        refuse_session(
+            stream,
+            "launched sessions need Linux PID namespaces, and this system has none, so \
+             agent-sign makes no attested session here"
+                .into(),
+        );
+        return;
+    }
+    if let Some(path) = agent_sign::launch::system_config() {
+        refuse_session(stream, agent_sign::launch::system_mode_refusal(&path));
+        return;
+    }
+    // SAFETY: getuid takes no arguments and can't fail.
+    let own = unsafe { libc::getuid() };
+    match agent_sign::session::peer_uid(stream.as_raw_fd()) {
+        Ok(uid) if uid == own => {}
+        Ok(uid) => {
+            refuse_session(
+                stream,
+                format!(
+                    "in one-account mode only the service's own account launches sessions, and \
+                     uid {uid} asked"
+                ),
+            );
+            return;
+        }
+        Err(e) => {
+            refuse_session(stream, format!("couldn't tell who asked ({e})"));
+            return;
+        }
+    }
+    // A launched session (in a PID namespace of its own) can't start another
+    // one, which would let it pick itself a new name.
+    match agent_sign::session::peer_in_other_pid_namespace(stream.as_raw_fd()) {
+        Ok(false) => {}
+        Ok(true) => {
+            refuse_session(
+                stream,
+                "a launched session can't launch another session: only a process outside any \
+                 sandbox launches"
+                    .into(),
+            );
+            return;
+        }
+        Err(e) => {
+            refuse_session(stream, format!("couldn't tell where the request came from ({e})"));
+            return;
+        }
+    }
+    let Some((slug, name)) = agent_sign::attribution::named_agent(agent) else {
+        refuse_session(stream, "no agent name was given (--agent)".into());
+        return;
+    };
+    let (session, client_end) = match start_session(state, &slug, &name, own) {
+        Ok(started) => started,
+        Err(message) => {
+            refuse_session(stream, message);
+            return;
+        }
+    };
+    eprintln!(
+        "[agent-signd] Launched session {} signs as {} (uid {own}, one account: isolated from \
+         other launched sessions, not from other processes of this account)",
+        session.id, session.identity.principal
+    );
+    let answer = match serde_json::to_string(&Response::SessionStarted {
+        principal: session.identity.principal.clone(),
+        session: session.id.clone(),
+    }) {
+        Ok(json) => format!("{json}\n"),
+        Err(_) => {
+            end_session(state, &session);
+            return;
+        }
+    };
+    if agent_sign::session::send_with_fd(
+        stream.as_raw_fd(),
+        answer.as_bytes(),
+        client_end.as_raw_fd(),
+    )
+    .is_err()
+    {
+        end_session(state, &session);
+        return;
+    }
+    drop(client_end);
+    {
+        let state = Arc::clone(state);
+        let session = Arc::clone(&session);
+        std::thread::spawn(move || serve_channel(state, session));
+    }
+    // The registration: the session lasts while the launcher keeps this
+    // connection open. Anything it sends is ignored.
+    let mut buf = [0u8; 256];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(_) => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    end_session(state, &session);
+}
+
+/// Draws a new session for `slug` (display `name`) under the lock: its id,
+/// a principal no session, approval or plain-path signer has had, after the
+/// name rules; records its start in `sessions.log`, synced; and makes its
+/// channel. Returns the session and the channel's end for the launcher.
+fn start_session(
+    state: &Arc<Mutex<DaemonState>>,
+    slug: &str,
+    name: &str,
+    uid: u32,
+) -> Result<(Arc<LiveSession>, OwnedFd), String> {
+    let mut st = state.lock().unwrap();
+    let mut drawn = None;
+    for _ in 0..16 {
+        let id = agent_sign::session::new_session_id();
+        let identity = AgentIdentity::new(slug, name, Some(&id)).in_domain(&st.identity.domain);
+        // The name rules first: a reserved or person's name, or one not
+        // allowed, gets no session and the program never runs.
+        st.identity.check(&identity)?;
+        let principal = identity.principal.as_str();
+        let used = st.launched.contains(principal)
+            || plain_path_holds(&st, principal)
+            || st
+                .approvals
+                .as_ref()
+                .is_some_and(|a| a.store.was_approved(principal));
+        if !used {
+            drawn = Some((id, identity));
+            break;
+        }
+    }
+    let (id, identity) = drawn.ok_or("couldn't draw a session name never used before")?;
+    st.session_log
+        .append("start", &id, &identity.principal, uid)
+        .map_err(|e| {
+            format!("couldn't record the session in sessions.log ({e}), so none was started")
+        })?;
+    let (service_end, client_end) = agent_sign::session::seqpacket_pair()
+        .map_err(|e| format!("couldn't make the session's channel ({e})"))?;
+    let session = Arc::new(LiveSession {
+        attestation: Attestation::Launcher {
+            session: id.clone(),
+            uid,
+            isolation: Isolation::PidNamespace,
+        },
+        id,
+        identity,
+        channel: service_end,
+        uid,
+        ended: AtomicBool::new(false),
+    });
+    st.launched.insert(session.identity.principal.clone());
+    st.sessions.insert(session.id.clone(), Arc::clone(&session));
+    Ok((session, client_end))
+}
+
+/// Serves a launched session's channel: every stream a process of the
+/// session sends over it is answered as that session, until the session
+/// ends (its channel is then shut, and this returns).
+fn serve_channel(state: Arc<Mutex<DaemonState>>, session: Arc<LiveSession>) {
+    let fd = session.channel.as_raw_fd();
+    loop {
+        let mut buf = [0u8; 1];
+        match agent_sign::session::recv_with_fd(fd, &mut buf) {
+            Ok((0, None)) | Err(_) => break,
+            Ok((_, None)) => continue,
+            Ok((_, Some(stream_fd))) => {
+                if session.ended.load(Ordering::SeqCst) {
+                    break;
+                }
+                if !is_socket(&stream_fd) {
+                    continue;
+                }
+                let mut stream = UnixStream::from(stream_fd);
+                let state = Arc::clone(&state);
+                let caller = Caller::Session(Arc::clone(&session));
+                std::thread::spawn(move || handle_client(&mut stream, state, caller));
+            }
+        }
+    }
+}
+
+/// Whether `fd` is a socket (a session sends the service one end of a
+/// stream pair; anything else is ignored).
+fn is_socket(fd: &OwnedFd) -> bool {
+    // SAFETY: an all-zero stat is a valid buffer for fstat to fill.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: fstat on a descriptor this process owns.
+    unsafe {
+        libc::fstat(fd.as_raw_fd(), &mut st) == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFSOCK
+    }
+}
+
+/// Ends a launched session: its channel is shut (so every later request on
+/// it is refused, and a process that outlived the launcher keeps a dead
+/// channel), its tokens and key are dropped, and the end is logged. Its
+/// principal stays in `launched`, so it is never drawn or signed again.
+fn end_session(state: &Arc<Mutex<DaemonState>>, session: &LiveSession) {
+    session.ended.store(true, Ordering::SeqCst);
+    // SAFETY: shutdown on the service's own end of the channel, which the
+    // session still holds open.
+    unsafe {
+        libc::shutdown(session.channel.as_raw_fd(), libc::SHUT_RDWR);
+    }
+    let mut st = state.lock().unwrap();
+    st.sessions.remove(&session.id);
+    st.valid_tokens
+        .retain(|_, (_, t)| t.session.as_deref() != Some(session.id.as_str()));
+    st.run_tokens
+        .retain(|_, t| t.session.as_deref() != Some(session.id.as_str()));
+    st.signers.forget(&session.identity.principal);
+    if let Err(e) =
+        st.session_log
+            .append("end", &session.id, &session.identity.principal, session.uid)
+    {
+        eprintln!(
+            "[agent-signd] couldn't record session {}'s end ({e})",
+            session.id
+        );
+    }
+    eprintln!(
+        "[agent-signd] Session {} ({}) ended",
+        session.id, session.identity.principal
+    );
 }
 
 /// The work an approval asked from `repo` on `branch` is for, if the

@@ -671,6 +671,36 @@ impl SessionSigners {
         principal: &str,
         now: u64,
     ) -> Result<&SessionSigner, String> {
+        self.signer_for_at_with(ca, principal, now, None)
+    }
+
+    /// The signer for a launched session's `principal`, whose certificate
+    /// carries `attestation` (how the launcher established the session; see
+    /// [`crate::attestation`]). A launched session's principal is never one
+    /// the plain path signs as (the service refuses it there), so the two
+    /// kinds of signer never share a principal.
+    pub fn signer_for_attested(
+        &mut self,
+        ca: &dyn CertificateIssuer,
+        principal: &str,
+        attestation: &Attestation,
+    ) -> Result<&SessionSigner, String> {
+        self.signer_for_at_with(ca, principal, now_secs(), Some(attestation))
+    }
+
+    /// Drops `principal`'s signer, if one is held: a launched session that
+    /// ended signs nothing more, so its key goes.
+    pub fn forget(&mut self, principal: &str) {
+        self.by_principal.remove(principal);
+    }
+
+    fn signer_for_at_with(
+        &mut self,
+        ca: &dyn CertificateIssuer,
+        principal: &str,
+        now: u64,
+        attestation: Option<&Attestation>,
+    ) -> Result<&SessionSigner, String> {
         // Idle ones first, so the cap only ever removes a signer in use when
         // that many are.
         self.by_principal
@@ -680,7 +710,7 @@ impl SessionSigners {
             .get(principal)
             .is_none_or(|(s, _, _)| !s.is_fresh(now));
         if stale {
-            let signer = SessionSigner::new(ca, principal, now)?;
+            let signer = SessionSigner::make(ca, principal, now, attestation)?;
             if !self.by_principal.contains_key(principal)
                 && self.by_principal.len() >= MAX_SIGNERS
                 && let Some(oldest) = self

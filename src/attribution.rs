@@ -639,6 +639,27 @@ pub fn identify_agent_with(get: impl Fn(&str) -> Option<String>) -> Option<Agent
     Some(AgentIdentity::new(&slug, &name, session.as_deref()))
 }
 
+/// The slug and display name for an agent named `name` the way
+/// `AGENT_SIGN_AGENT_NAME` names one (a display name or a slug), as the
+/// launcher's `--agent` takes it: the built-in agents' slugs get their own
+/// display names ("claude-code" is "Claude Code"), any other name is cleaned
+/// as [`identify_agent_with`] cleans it and slugged with [`slug_of`]. `None`
+/// when nothing is left of the name.
+pub fn named_agent(name: &str) -> Option<(String, String)> {
+    let name = clean_display_name(name);
+    if name.is_empty() {
+        return None;
+    }
+    let slug = slug_of(&name);
+    let display = match slug.as_str() {
+        "claude-code" => "Claude Code".to_string(),
+        "codex" => "Codex".to_string(),
+        "gemini-cli" => "Gemini CLI".to_string(),
+        _ => name,
+    };
+    Some((slug, display))
+}
+
 /// [`identify_agent_with`] for this process's environment.
 pub fn identify_agent() -> Option<AgentIdentity> {
     identify_agent_with(|k| std::env::var(k).ok())

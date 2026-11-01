@@ -1,6 +1,6 @@
 //! `agent-sign`: the command line for agent-sign.
 //!
-//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `trust install`, `verify`, `doctor`, `--version`, `--help`. Any other
+//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `trust install`, `verify`, `launch`, `doctor`, `--version`, `--help`. Any other
 //! arguments are treated as git calling it as `gpg.ssh.program`, exactly as
 //! `agent-sign` did, so `agent-sign` can be a link to this program. New setups
 //! point git at `agent-ssh-sign` instead.
@@ -45,6 +45,9 @@ fn main() -> ExitCode {
         }
         if first_arg == "verify" {
             return run_verify(&args[2..]);
+        }
+        if first_arg == "launch" {
+            return run_launch(&env::args_os().skip(2).collect::<Vec<_>>());
         }
         if first_arg == "--version" || first_arg == "-v" || first_arg == "-V" {
             println!("agent-sign {}", env!("CARGO_PKG_VERSION"));
@@ -91,6 +94,9 @@ fn print_help() {
     );
     println!(
         "  agent-sign verify <rev>                  (Check a commit's signature, then say how its signer's name was established)"
+    );
+    println!(
+        "  agent-sign launch --agent <name> -- <program> [args...]  (Run an agent as a launched session: its own name, sandbox and channel; Linux)"
     );
     println!(
         "  agent-sign doctor                        (Run full system diagnostics and check health)"
@@ -301,6 +307,39 @@ fn run_verify(args: &[String]) -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+/// `agent-sign launch --agent <name> -- <program> [args...]`: runs the
+/// program as a new launched session (see `agent_sign::launch`).
+fn run_launch(args: &[std::ffi::OsString]) -> ExitCode {
+    let usage = || {
+        eprintln!("usage: agent-sign launch --agent <name> -- <program> [args...]");
+        ExitCode::from(2)
+    };
+    let mut agent: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--" {
+            i += 1;
+            break;
+        } else if arg == "--agent" {
+            let Some(value) = args.get(i + 1) else {
+                return usage();
+            };
+            agent = Some(value.to_string_lossy().into_owned());
+            i += 2;
+        } else if let Some(value) = arg.strip_prefix("--agent=") {
+            agent = Some(value.to_string());
+            i += 1;
+        } else {
+            return usage();
+        }
+    }
+    let (Some(agent), Some(program)) = (agent, args.get(i)) else {
+        return usage();
+    };
+    agent_sign::launch::run(&agent, program, &args[i + 1..])
 }
 
 fn run_leases() -> ExitCode {

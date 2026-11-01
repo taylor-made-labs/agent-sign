@@ -42,6 +42,14 @@ pub const CLAIMED_WORDS: &str = "claimed by a process in a shared account: the c
 records no attestation, so any process of the account the service ran in could have asked \
 for this name";
 
+/// What `agent-sign verify` says first about a session the one-account
+/// launcher started (decision D4, 31 Oct 2026): exactly how far its
+/// isolation goes, never "proven". A plain process of the same account can
+/// still reach into such a session (`pidfd_getfd`), which only a uid per
+/// session closes.
+pub const LAUNCHER_SAME_ACCOUNT_WORDS: &str = "launcher, same account: isolated from other \
+launched sessions, not from other processes of this account";
+
 /// How a launched session was kept apart from other processes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Isolation {
@@ -156,9 +164,8 @@ impl Attestation {
                 uid,
                 isolation: Isolation::PidNamespace,
             } => format!(
-                "launcher: agent-sign's launcher started this session ({session}, uid {uid}) and \
-                 chose its name; same account: it was isolated from other launched sessions, \
-                 not from other processes of this account"
+                "{LAUNCHER_SAME_ACCOUNT_WORDS} (agent-sign's launcher started this session, \
+                 {session}, as uid {uid}, and chose its name)"
             ),
             Attestation::Launcher {
                 session,
@@ -264,6 +271,13 @@ mod tests {
         for a in all() {
             let w = a.describe();
             match a {
+                Attestation::Launcher {
+                    isolation: Isolation::PidNamespace,
+                    ..
+                } => {
+                    assert!(!w.contains("claimed") && !w.contains("unattested"), "{w}");
+                    assert!(w.contains(LAUNCHER_SAME_ACCOUNT_WORDS), "{w}");
+                }
                 Attestation::Launcher { .. } => {
                     assert!(!w.contains("claimed") && !w.contains("unattested"), "{w}");
                 }

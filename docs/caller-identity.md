@@ -51,9 +51,49 @@ and D3, 31 Oct 2026):
   against accidents and a second service, not against the account itself,
   which can edit its own allowed-signers file; the boundary is system mode.
 
-Not built yet: the launcher and sessions, the switch that stops signing
-plain processes (P7), `agent-git` saying when the live authority isn't
-trusted yet, and system mode.
+- **The launcher and sessions, in one account** (build step S6, decision
+  D4; `src/launch.rs`, `src/session.rs`, the session code in
+  `src/bin/agent_signd.rs`): `agent-sign launch --agent <name> --
+  <program> [args...]`, Linux only. The service makes the session's id
+  (128 random bits) and principal, after the same name rules as any token,
+  so a reserved or person's name, or one not allowed, gets no session and
+  the program never runs; it never draws a principal a session, an
+  approval or the plain path has had (`~/.agent-sign/sessions.log`, synced,
+  read at start). Only a caller running as the service's own account may
+  launch, and not once a system config exists (`/etc/agent-sign/system.toml`;
+  checked at every launch, by the launcher and the service). The session's
+  channel is one end of a `SOCK_SEQPACKET` pair, inherited as the
+  descriptor `AGENT_SIGN_CHANNEL_FD` names; a client counts it only if it
+  is such a socket whose peer runs as the service's account, and opens a
+  private stream over it for each request (`SCM_RIGHTS`). Tokens issued on
+  a session's channel are bound to the session's id: they sign only on
+  that channel, while the session lasts, and the plain path never gets a
+  token for a launched session's principal. When the launcher's
+  registration closes, the session ends: its channel is shut and refused,
+  its tokens and key dropped, its id never used again. The launcher strips
+  every identity claim from the environment (keeping `AGENT_SIGN_SOCKET`,
+  `_REAL_GIT`, `_BIN` and `_CONNECT_WAIT_MS`), makes itself non-dumpable,
+  closes its copy of the channel once the program has it, and runs the
+  program under bwrap: its own PID and IPC namespaces, `/` read-only, only
+  its own working copy (the git work tree it starts in, and that
+  repository's git folders) and a private `/tmp` (`TMPDIR`) writable,
+  `~/.agent-sign` and agent-sign's programs read-only even inside a
+  working copy, a private `/dev`, and an empty `/run/user/<uid>` so it
+  can't reach this account's user services. A working copy that holds the
+  home folder or agent-sign's state is refused. Certificates of launched
+  sessions carry `launcher session=<id> uid=<n> isolation=pid-namespace`,
+  and `agent-sign verify` says "launcher, same account: isolated from
+  other launched sessions, not from other processes of this account".
+  Known gap, recorded by an ignored test: a plain process of the same
+  account can take a session's channel with `pidfd_getfd`; only a uid per
+  session (system mode) closes it. On macOS, `launch` says there is no
+  attested session there and runs nothing. In a session, `agent-git`
+  takes its identity from the service (`SessionIdentity`), never from
+  marks or `AGENT_SIGN_AGENT_NAME`.
+
+Not built yet: the switch that stops signing plain processes (P7, step
+S8), `agent-git` saying when the live authority isn't trusted yet, and
+system mode.
 
 ## The problem
 
