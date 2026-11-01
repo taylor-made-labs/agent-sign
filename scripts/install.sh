@@ -17,7 +17,9 @@ set -euo pipefail
 # question below). The installer also routes your own SSH signing through
 # agent-sign (git's gpg.ssh.program), keeping your signer as its
 # fallback_program, and keeps a marked block in your allowed_signers file
-# that trusts agents' signatures. The service runs
+# that trusts agents' signatures: once the service is up it runs
+# `agent-sign trust install`, the only thing that writes that trust (a
+# service's start never does). The service runs
 # as the LaunchAgent com.agentsign.agent-signd (macOS) or the systemd
 # user unit agent-signd (Linux). On macOS it runs from a copy inside a small
 # app bundle, ~/.agent-sign/agent-sign.app, so that the system's Touch ID
@@ -188,8 +190,8 @@ LEGACY_KEY_FILE="$KEYS_DIR/agent_ed25519"
 LEGACY_PUB_KEY_FILE="$KEYS_DIR/agent_ed25519.pub"
 # Where an earlier build of this change moved that private half: deleted too.
 RETIRED_DIR="$KEYS_DIR/retired"
-# The managed block in your allowed_signers file: the service rewrites the
-# lines between these two at each start, and nothing outside them.
+# The managed block in your allowed_signers file: `agent-sign trust install`
+# rewrites the lines between these two, and nothing outside them.
 TRUST_BLOCK_BEGIN="# agent-sign: agents' certificate authorities, managed; do not edit"
 TRUST_BLOCK_END="# agent-sign: end of agents' certificate authorities"
 # A bare trust line an earlier version added (before the managed block): one
@@ -397,7 +399,7 @@ if [ -t 0 ] && [ "$ASSUME_YES" = false ]; then
     echo "  • put agent-sign's programs and its config in ~/.agent-sign (the agents' certificate"
     echo "    authority lives only in the service's memory; no private key is stored)"
     echo "  • keep a marked block in git's allowed_signers file that trusts agents' signatures"
-    echo "    for $TRUSTED_NAMES only (the service updates it each time it starts)"
+    echo "    for $TRUSTED_NAMES only (\`agent-sign trust install\` updates it; run it after the service restarts)"
     if [ -n "$MACHINE" ]; then
         echo "  • name this machine \"$MACHINE\" ([identity] machine in ~/.agent-sign/config.toml):"
         echo "    agents' names become <agent>.<session>@$MACHINE.agents.local"
@@ -832,12 +834,11 @@ fi
 ALLOWED_SIGNERS_FILE="${ALLOWED_SIGNERS_FILE/#\~/$HOME}"
 
 # The managed block: the lines `agent-sign trust-line` prints (one per
-# authority the service has started with), between two marker lines. The
-# service rewrites the block at each start, so a new authority is trusted
-# with no step of yours; nothing outside the markers is changed. Making the
-# block for the first time moves a bare trust line an earlier version added
-# into it. Before the service's first start there may be no line yet: it
-# adds its own when it starts.
+# authority `agent-sign trust install` recorded), between two marker lines;
+# nothing outside the markers is changed. Making the block for the first
+# time moves a bare trust line an earlier version added into it. A service's
+# start never writes trust: once the service below is up, the installer runs
+# `agent-sign trust install`, which adds its authority to this block.
 TRUST_LINES=$("$INSTALL_DIR/agent-sign" trust-line 2>/dev/null || true)
 write_trust_block() {
     local file="$1"
@@ -869,7 +870,7 @@ write_trust_block() {
 }
 mkdir -p "$(dirname "$ALLOWED_SIGNERS_FILE")"
 write_trust_block "$ALLOWED_SIGNERS_FILE"
-ok "agent-sign's block in $ALLOWED_SIGNERS_FILE trusts agents' signatures for $TRUSTED_NAMES only; the service keeps it current"
+ok "agent-sign's block in $ALLOWED_SIGNERS_FILE trusts agents' signatures for $TRUSTED_NAMES only; \`agent-sign trust install\` keeps it current"
 
 # ─── The old shared agent key ───────────────────────────────────────────────
 # Versions before per-agent identities signed every agent commit with one
@@ -1094,8 +1095,24 @@ else
     start_by_hand
 fi
 
-# Give daemon a moment to start
-sleep 1
+# Trust the service's authority: wait for the service to answer (a few
+# seconds at most), then `agent-sign trust install`, the only thing that
+# writes trust. A start never does (P3, docs/caller-identity.md), so the
+# installer's own flow ends with the new service trusted, and nothing else
+# needs doing on a laptop.
+TRUST_INSTALLED=false
+for _ in $(seq 1 25); do
+    if "$INSTALL_DIR/agent-signd" status 2>/dev/null | grep 'active' >/dev/null; then
+        break
+    fi
+    sleep 0.2
+done
+if "$INSTALL_DIR/agent-sign" trust install; then
+    TRUST_INSTALLED=true
+    ok "The service's certificate authority is trusted for $TRUSTED_NAMES in $ALLOWED_SIGNERS_FILE"
+else
+    warn "The service's certificate authority isn't trusted yet: once it's running, run: agent-sign trust install"
+fi
 
 # ─── Step 9: Configure agent environments & shell PATH ──────────────────────
 step "Configuring environment & agent integrations"
@@ -1207,7 +1224,7 @@ verify "agent-ssh-sign binary exists" "[ -x '$INSTALL_DIR/agent-ssh-sign' ]"
 verify "agent-git binary exists"     "[ -x '$INSTALL_DIR/agent-git' ]"
 verify "git shim exists"            "[ -x '$INSTALL_DIR/git' ]"
 verify "No agents' authority private key stored" "[ ! -e '$CA_KEY_FILE' ]"
-verify "Agents' authority public key recorded at start" "[ -s '$CAS_HISTORY_FILE' ]"
+verify "Service's authority trusted (agent-sign trust install)" "[ '$TRUST_INSTALLED' = true ] && [ -s '$CAS_HISTORY_FILE' ]"
 verify "Config file exists"         "[ -f '$CONFIG_FILE' ]"
 verify "Your own signing goes through agent-sign" "[ \"\$(git config --global --includes --get gpg.ssh.program)\" = '$AGENT_SSH_SIGN' ]"
 verify "Daemon socket exists"       "[ -S '$CONFIG_DIR/daemon.sock' ]"

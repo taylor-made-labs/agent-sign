@@ -6,11 +6,14 @@ review of `feat/servers` at f3c9278. It's done when every test in
 passes here, and every test in `tests/test_caller_identity_sitting.rs`
 passes on the server after the sitting.
 
-Built so far (build plan steps S1 to S4, 31 Oct 2026):
+Built so far (build plan steps S1 to S5, and the suite PM's decisions D2
+and D3, 31 Oct 2026):
 
 - **The approval path** (path 1 below): `[approvals] commitments_key` in
   agent-sign's own config, and the `SignApproved` request
-  (`src/commit_approval.rs`, the handler in `src/bin/agent_signd.rs`). It
+  (`src/commit_approval.rs`, the handler in `src/bin/agent_signd.rs`). The
+  approval binds the whole commit (D3): its `commit_sha256` must be the
+  SHA-256 of exactly the unsigned commit object presented. It
   also requires the commit's author to be the approved principal, checks
   and records the nonce in one step under the service's lock, synced to
   disk before signing, and neither needs nor leaves a lease. Its rate
@@ -30,10 +33,27 @@ Built so far (build plan steps S1 to S4, 31 Oct 2026):
   with `ssh-keygen` from `PATH` against the allowed-signers file git names
   (scope-less, through the real git), at the committer's date, and only
   then prints the attestation; otherwise `not verified: <why>`, exit 1.
+- **The authority without OpenBao** (D2, P3; `src/state_lock.rs`): the
+  service takes an exclusive `flock` on `~/.agent-sign/agent-signd.lock`
+  before it writes anything in the state folder (a stale socket's removal
+  included), so a second service for the same state stops with a message.
+  The authority lives in the service's memory for its lifetime. A start
+  writes only the live public key (`keys/agents_ca_ed25519.pub`, and the
+  lock file), never `agents_cas.pub` or the managed block. **`agent-sign
+  trust install` is the only writer of trust**: it records the live
+  authority in `agents_cas.pub` and rewrites the managed block; the
+  installer runs it once the service is up. `agent-sign trust-line` prints
+  the recorded authorities, plus the live one only while a service holds
+  the lock and wrote it this run. `agent-sign doctor` says when the live
+  authority isn't trusted yet. Known gap, by design until a keystore-backed
+  authority (backlog): after a restart, new commits aren't trusted until
+  `agent-sign trust install` runs again. In one account this guards
+  against accidents and a second service, not against the account itself,
+  which can edit its own allowed-signers file; the boundary is system mode.
 
 Not built yet: the launcher and sessions, the switch that stops signing
-plain processes (P7), the state lock and trust written only at install
-(P3), and system mode.
+plain processes (P7), `agent-git` saying when the live authority isn't
+trusted yet, and system mode.
 
 ## The problem
 
@@ -49,11 +69,13 @@ process in the account can:
 - sign as any other session, or under any agent name the config allows;
 - edit `config.toml` and restart the service, widening `allowed_agents` or
   `allow_main_branch`;
-- start its own `agent-signd`. Each start makes a new authority and adds it
+- start its own `agent-signd`. Each start made a new authority and added it
   to `agents_cas.pub` and to the managed block in the allowed-signers file.
-  So the new service's signatures verify as Good for any
-  `*@<machine>.agents.local`, and they skip the allowlist, the date window
-  and the main-branch rule.
+  So the new service's signatures verified as Good for any
+  `*@<machine>.agents.local`, and they skipped the allowlist, the date
+  window and the main-branch rule. (Fixed for a second service on the same
+  state by the state lock and `trust install`, D2; the account itself can
+  still edit its trust files, until system mode.)
 
 Moving agent-sign into its own account fixes the last two, not the first.
 The service would still see every caller as the one `agents` uid, and would
@@ -88,8 +110,14 @@ this shape, which should become the commitments format's commit kind:
 | `machine` | this machine |
 | `repo`, `branch` | the request's working copy and branch, and the branch isn't protected |
 | `tree`, `parents` | the commit's own `tree` and `parent` lines, so no other content |
-| `nonce` | never seen before; kept in agent-sign's own state |
+| `commit_sha256` | the lowercase hex SHA-256 of exactly the unsigned commit object presented (the bytes git hands its signing program, without `gpgsig`), so no other message, author or committer name, or date (D3). Required: an approval without it is refused |
+| `nonce` | never seen before; checked and recorded in one step under the service's lock, synced to disk before signing; kept in agent-sign's own state |
 | `expires_at` | in the future |
+
+The runner builds the unsigned commit object first, with fixed author and
+committer dates, hashes it, gets the approval for that hash, and presents
+both. The commit's author and committer emails must also be the
+principal. The path needs no lease.
 
 The signature is an SSHSIG over the exact approval text, in the namespace
 `agent-sign-commit-approval`. Any other key, namespace or text is refused
@@ -103,8 +131,9 @@ Two things to settle with the suite:
   field names above are the tests'. When the commitments format is written,
   align them in one change to the test file.
 - Who presents the approval doesn't matter, because the approval is what's
-  trusted. A stolen approval is useless, because it signs one tree on one
-  parent, once.
+  trusted. A stolen approval is useless, because it signs one exact commit
+  object (`commit_sha256`), once. Presented first by a thief, it gets that
+  same commit signed, which is what was approved.
 
 ### Path 2: outside agents, a trusted launcher
 

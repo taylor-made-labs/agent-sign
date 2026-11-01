@@ -15,7 +15,8 @@ you anything. It runs on macOS and Linux, laptops and servers alike.
 - **One block of trust.** A marked block in your allowed-signers file trusts
   agents' signatures for agents' names only (`*@agents.local`, or
   `*@<machine>.agents.local` once you [name the machine](#naming-the-machine)),
-  never your email; the installer adds it and the service keeps it current.
+  never your email; the installer adds it and runs `agent-sign trust install`,
+  the only thing that writes it (run it again after the service restarts).
   Then `git log --show-signature` shows a Good signature for the agent that
   made each commit.
 - **Only names you allow.** Well-known agents are allowed out of the box;
@@ -264,13 +265,18 @@ signature, for its own principal only:
 (On a named machine the lines start `*@<machine>.agents.local`.)
 
 The service makes a new certificate authority, in memory, each time it
-starts, and adds its public key to `~/.agent-sign/keys/agents_cas.pub`
-(with the date; earlier ones stay). At each start it rewrites the lines
-between those two markers with one line per authority (what
-`agent-sign trust-line` prints), so commits certified before a restart
-still verify, and a new authority is trusted with no step of yours. It
-never changes anything outside the markers, and does nothing if they
-aren't there.
+starts, and keeps it for as long as it runs. **A start never changes what
+verifiers trust**: only `agent-sign trust install` does. It adds the
+running service's authority to `~/.agent-sign/keys/agents_cas.pub` (with
+the date; earlier ones stay) and rewrites the lines between those two
+markers with one line per recorded authority (what `agent-sign trust-line`
+prints), so commits certified before a restart still verify. It never
+changes anything outside the markers. The installer runs it once the
+service is up, so a fresh install needs nothing more; after the service
+restarts (a reboot, an upgrade), run `agent-sign trust install` again, and
+`agent-sign doctor` says when it's needed. Only one service runs per state
+folder: a second `agent-signd` for the same `~/.agent-sign` stops at once,
+without touching it.
 
 Then `git log --show-signature` shows
 `Good "git" signature for claude-code.1a2b3c4d@agents.local`. Each line
@@ -684,6 +690,7 @@ agent-sign deny --all        # answer no to all of them and close their prompts
 agent-sign status            # is the service running
 agent-sign doctor            # check the whole setup, with fixes
 agent-sign trust-line        # the allowed-signers lines for this machine's agents
+agent-sign trust install     # trust the running service's authority (after a restart)
 agent-sign verify <rev>      # check a commit's signature, then say how the agent's name was established
 ```
 
@@ -693,6 +700,11 @@ verifies prints `attestation: ...`: "approval" for a commit signed on a
 commit approval, and "claimed by a process in a shared account" for a
 certificate that records nothing (see `docs/caller-identity.md`). Otherwise
 it prints `not verified: <why>` and exits 1.
+
+A commit approval binds the whole commit: it carries `commit_sha256`, the
+SHA-256 of the exact unsigned commit object (message, author, committer and
+dates included), and agent-sign signs only that object, once. A captured
+approval presented with any other message, name or date is refused.
 
 ## Uninstall
 

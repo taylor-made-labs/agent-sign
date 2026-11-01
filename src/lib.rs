@@ -36,5 +36,6 @@ pub mod paths;
 pub mod protocol;
 pub mod repo_info;
 pub mod ssh_sign;
+pub mod state_lock;
 pub mod verify;
 pub mod work;

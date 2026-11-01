@@ -64,9 +64,7 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use clap::{Parser, Subcommand};
 
-use agent_sign::agents_ca::{
-    AgentsCa, BlockUpdate, CertificateIssuer, SessionSigner, SessionSigners,
-};
+use agent_sign::agents_ca::{AgentsCa, CertificateIssuer, SessionSigner, SessionSigners};
 use agent_sign::approval::{
     Approval, Asked, BranchReach, MAX_PENDING_REQUESTS, RefusalBackoff, auth_reason, confirm,
     has_unsafe_display_chars, platform_authenticator,
@@ -282,16 +280,17 @@ fn run_setup() -> Result<(), Box<dyn std::error::Error>> {
     println!("========================================================");
     println!(
         "The agents' certificate authority is made in memory each time the service\n\
-         starts, and its private key is never written anywhere. Each start adds its\n\
-         public key to {}.",
+         starts, and its private key is never written anywhere. A start never\n\
+         changes what verifiers trust: `agent-sign trust install` adds the running\n\
+         service's authority to {} and to agent-sign's block in\n\
+         the file git's gpg.ssh.allowedSignersFile names.",
         keys_dir
             .join(agent_sign::agents_ca::CAS_HISTORY_FILE)
             .display()
     );
     println!(
-        "\nTo see agents' commits as Good signatures, the file git's\n\
-         gpg.ssh.allowedSignersFile names needs the lines `agent-sign trust-line`\n\
-         prints. The installer adds a block there that the service keeps current."
+        "\nThe installer adds that block and runs `agent-sign trust install` once the\n\
+         service is up. After the service restarts, run it again."
     );
     println!("========================================================");
 
@@ -299,39 +298,29 @@ fn run_setup() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Makes this start's agents' certificate authority, in memory, after
-/// refusing a private key an earlier build left in a file; records its
-/// public key (`agent_sign::agents_ca::record_authority`); and rewrites the
-/// managed block in the person's allowed-signers file, if it has one, so the
-/// new authority is trusted with no step of theirs. The block's lines trust
-/// the authorities for `domain` only (this machine's agents).
-fn start_authority(base_dir: &Path, domain: &str) -> Result<AgentsCa, Box<dyn std::error::Error>> {
+/// refusing a private key an earlier build left in a file. The authority
+/// lives for this service's lifetime. The start writes only its public half:
+/// the live key file (`agent_sign::agents_ca::write_live_key`) and the state
+/// lock (`agent_sign::state_lock`), neither a trust entry. It never appends
+/// to the authority history or rewrites the managed block in the person's
+/// allowed-signers file: only `agent-sign trust install` writes trust
+/// (decision D2; P3, docs/caller-identity.md), so starting another service
+/// never changes what verifiers trust.
+fn start_authority(
+    base_dir: &Path,
+    lock: &mut agent_sign::state_lock::StateLock,
+) -> Result<AgentsCa, Box<dyn std::error::Error>> {
     let keys_dir = agent_sign::agents_ca::keys_dir_in(base_dir);
     agent_sign::agents_ca::refuse_unprotected_key(&keys_dir)?;
     let ca = AgentsCa::generate(&agent_sign::agents_ca::hostname());
-    let lines = agent_sign::agents_ca::record_authority(
-        &keys_dir,
-        &ca.public_key_openssh(),
-        agent_sign::agents_ca::now_secs(),
-        domain,
-    )?;
+    let line = ca.public_key_openssh();
+    agent_sign::agents_ca::write_live_key(&keys_dir, &line)?;
+    lock.record_live_authority(&line)?;
+    // New this start, so nothing trusts it yet.
     eprintln!(
-        "[agent-signd] made this start's agents' certificate authority in memory ({} trusted in all)",
-        lines.len()
+        "[agent-signd] made this start's agents' certificate authority in memory; it isn't \
+         trusted yet: run `agent-sign trust install` to trust it"
     );
-    if let Some(file) = agent_sign::agents_ca::global_allowed_signers_file() {
-        match agent_sign::agents_ca::update_allowed_signers(&file, &lines) {
-            Ok(BlockUpdate::Rewritten) => eprintln!(
-                "[agent-signd] updated agent-sign's block in {}",
-                file.display()
-            ),
-            Ok(BlockUpdate::Unchanged) | Ok(BlockUpdate::NoBlock) => {}
-            Err(e) => eprintln!(
-                "[agent-signd] couldn't update agent-sign's block in {} ({e}): agent commits \
-                 made from now on may show as unverified until `agent-sign trust-line`'s lines are there",
-                file.display()
-            ),
-        }
-    }
     Ok(ca)
 }
 
@@ -408,6 +397,17 @@ fn run_daemon(
     // shared agent key of earlier versions (`agent_ed25519`) is no longer
     // used.
     let base_dir = get_state_dir();
+    // One service per state folder (decision D2): the exclusive state lock,
+    // taken before anything in the state folder is written (the approval
+    // store, the live key, a stale socket's removal), and held until this
+    // process ends. A second service for the same state stops here.
+    let mut state_lock = match agent_sign::state_lock::StateLock::acquire(&base_dir) {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("[agent-signd] refusing to start: {e}");
+            std::process::exit(1);
+        }
+    };
     // The config's [identity] was checked when it loaded (a bad machine name
     // stops the service there, before the authority is made).
     // People's names, never certified as agents' (M2, 31 Oct 2026): the
@@ -484,7 +484,8 @@ fn run_daemon(
     let approvals = match &config.approvals.commitments_key {
         None => {
             eprintln!(
-                "[agent-signd] approvals: off ([approvals] commitments_key isn't set), so                  SignApproved requests are refused"
+                "[agent-signd] approvals: off ([approvals] commitments_key isn't set), so \
+                 SignApproved requests are refused"
             );
             None
         }
@@ -498,7 +499,8 @@ fn run_daemon(
                 .ok_or("[approvals] commitments_key needs [identity] machine")?;
             let store = ApprovalStore::open(&base_dir, agent_sign::agents_ca::now_secs())?;
             eprintln!(
-                "[agent-signd] approvals: signs commits approved by the commitments key {} for                  machine {machine}",
+                "[agent-signd] approvals: signs commits approved by the commitments key {} for \
+                 machine {machine}",
                 key.fingerprint()
             );
             Some(ApprovalPath {
@@ -508,13 +510,16 @@ fn run_daemon(
             })
         }
     };
-    let ca = start_authority(&base_dir, &identity.domain)?;
+    let ca = start_authority(&base_dir, &mut state_lock)?;
 
     let socket_path = custom_socket
         .map(PathBuf::from)
         .unwrap_or_else(default_socket_path);
 
-    // Remove old stale socket
+    // Remove a stale socket, only after the state lock is held, so a second
+    // service for this state can't delete a live service's socket. (A
+    // `--socket` outside the state folder, shared by services for different
+    // state folders, isn't covered by this lock.)
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }

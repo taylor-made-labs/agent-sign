@@ -23,11 +23,21 @@
 //!   machine's domain>` whose agent name this machine certifies (never a
 //!   reserved or person's name: [`crate::attribution::IdentityPolicy`]);
 //! - it names the request's working copy (canonical path) and branch;
+//! - its `commit_sha256` is the SHA-256 of exactly the bytes the service is
+//!   asked to sign: the unsigned commit object, message, names and dates
+//!   included (decision D3, the suite PM, 31 Oct 2026: binding only the
+//!   tree, parents and emails let whoever presented a captured approval
+//!   first sign the approved tree with their own message and dates, under
+//!   the approval's attestation). The runner builds the commit object first,
+//!   with fixed author and committer dates, hashes it, asks for the
+//!   approval, and presents both;
 //! - the commit's headers are exactly its `tree`, its `parent`s in order,
 //!   one `author` and one `committer`, both with the principal as their
 //!   email ([`check_buffer`]: the critique of the build plan, 31 Oct 2026,
 //!   found that binding only the committer let whoever presented a captured
-//!   approval first sign a commit authored by "Taylor");
+//!   approval first sign a commit authored by "Taylor"). The hash already
+//!   binds these; the check stays so that an approval the commitments check
+//!   made for a malformed commit still signs nothing outside these rules;
 //! - it hasn't expired, and its nonce was never used.
 //!
 //! The service adds what needs its own state: the branch isn't protected,
@@ -38,10 +48,9 @@
 //! not used up, so presenting a captured approval with other content can't
 //! spend it before the real runner does.
 //!
-//! What an approval doesn't bind yet: the commit message and the dates.
-//! The field names are the tests'; when the commitments format is written,
-//! a hash of the whole commit buffer should join them, as one change to
-//! `tests/test_caller_identity.rs`.
+//! The field names are the tests' (`commit_sha256` is the builder's choice,
+//! D3); when the commitments format is written, they are aligned with it in
+//! one labelled change to the tests.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -141,6 +150,12 @@ pub struct CommitApproval {
     pub nonce: String,
     /// When the approval stops being good, in seconds since the epoch.
     pub expires_at: u64,
+    /// The lowercase hex SHA-256 of the exact unsigned commit object the
+    /// approval is for: the bytes git hands its signing program (the commit
+    /// without its `gpgsig` header), which are the bytes signed. Required:
+    /// an approval without it binds nothing about the commit's message,
+    /// names or dates (D3).
+    pub commit_sha256: String,
 }
 
 /// What the service checks an approval against.
@@ -261,14 +276,29 @@ pub fn check(ctx: &Context<'_>, req: &Presented<'_>) -> Result<Approved, String>
     if !is_object_id(&approval.tree) || !approval.parents.iter().all(|p| is_object_id(p)) {
         return refused("its tree and parents must be git object ids".to_string());
     }
+    if approval.commit_sha256.len() != 64 || !is_lower_hex(&approval.commit_sha256) {
+        return refused("its commit_sha256 isn't a lowercase hex SHA-256".to_string());
+    }
+    if sha256_hex(req.buffer) != approval.commit_sha256 {
+        return refused(
+            "the commit presented isn't the one approved (its SHA-256 differs from the \
+             approval's commit_sha256: another message, name or date)"
+                .to_string(),
+        );
+    }
     if let Err(why) = check_buffer(req.buffer, &approval) {
         return refused(why);
     }
-    let sha256 = Sha256::digest(req.text.as_bytes())
+    let sha256 = sha256_hex(req.text.as_bytes());
+    Ok(Approved { approval, sha256 })
+}
+
+/// The lowercase hex SHA-256 of `data`.
+fn sha256_hex(data: &[u8]) -> String {
+    Sha256::digest(data)
         .iter()
         .map(|b| format!("{b:02x}"))
-        .collect();
-    Ok(Approved { approval, sha256 })
+        .collect()
 }
 
 /// The email of a git ident `Name <email> <time> <zone>`, if it has exactly
@@ -540,6 +570,7 @@ mod tests {
             parents: vec![PARENT.into()],
             nonce: "0123456789abcdef".into(),
             expires_at: 2_000_000_000,
+            commit_sha256: "0".repeat(64),
         }
     }
 

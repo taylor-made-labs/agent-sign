@@ -18,18 +18,24 @@
 //! keys unprotected, they must be protected from the start"). A private key
 //! lives in OpenBao, a hardware or OS keystore, or only in a running
 //! process's memory, never in a plain file. So the authority is made in
-//! memory each time the service starts ([`AgentsCa::generate`]) and its
-//! private half is never written anywhere; only its public half is kept, in
-//! the append-only `keys/agents_cas.pub` ([`record_authority`]), so commits
-//! certified by an earlier run keep verifying. Issuing goes through the
+//! memory each time the service starts ([`AgentsCa::generate`]), lives for
+//! that service's lifetime, and its private half is never written anywhere.
+//! At start the service writes only its public half, as the live key file
+//! [`CA_PUB_FILE`] ([`write_live_key`]) and in the state lock
+//! ([`crate::state_lock`]); neither is a trust entry.
+//!
+//! **Only `agent-sign trust install` writes trust** (decision D2, the suite
+//! PM, 31 Oct 2026). A start never does: a service that wrote its own
+//! authority into the trust files made any second service started in the
+//! account trusted at once (P3, docs/caller-identity.md). `trust install`
+//! appends the live authority to the append-only `keys/agents_cas.pub`
+//! ([`record_authority`]), so commits certified by an earlier run keep
+//! verifying, and rewrites the managed block of the user's allowed-signers
+//! file, between [`BLOCK_BEGIN`] and [`BLOCK_END`] (the installer writes the
+//! block, and runs `trust install` once the service is up), with only that
+//! block changed ([`update_allowed_signers`]). Issuing goes through the
 //! [`CertificateIssuer`] port, whose one adapter today is that in-memory
 //! authority; OpenBao's SSH secrets engine is the intended second.
-//!
-//! The user's allowed-signers file can carry a managed block between
-//! [`BLOCK_BEGIN`] and [`BLOCK_END`] (the installer writes it); at each start
-//! the service rewrites that block, and only that block, with the current
-//! trust lines ([`update_allowed_signers`]), so a new authority is trusted
-//! with no step of the user's.
 //!
 //! A certificate for an identity that something established (a commit
 //! approval today, the trusted launcher later) records how, in the
@@ -69,13 +75,16 @@ use crate::crypto::sshsig_armored;
 pub const CA_KEY_FILE: &str = "agents_ca_ed25519";
 
 /// The current run's authority, one OpenSSH public key line, in the keys
-/// folder: rewritten at each start. Programs that need a public key file to
-/// name (git's `user.signingkey` for an agent commit) use it.
+/// folder: rewritten at each start ([`write_live_key`]). Programs that need
+/// a public key file to name (git's `user.signingkey` for an agent commit)
+/// use it. Never trusted from here: an earlier development build kept a key
+/// whose private half sat in a plain file under this name.
 pub const CA_PUB_FILE: &str = "agents_ca_ed25519.pub";
 
-/// Every authority the service has started with, one per line, oldest
-/// first, each an OpenSSH public key line with the time it started as its
-/// comment (`ssh-ed25519 AAAA... 2026-10-28T14:03:12Z`). Append-only.
+/// Every authority `agent-sign trust install` has trusted, one per line,
+/// oldest first, each an OpenSSH public key line with the time it was
+/// recorded as its comment (`ssh-ed25519 AAAA... 2026-10-28T14:03:12Z`).
+/// Append-only, and never written by a service's start.
 pub const CAS_HISTORY_FILE: &str = "agents_cas.pub";
 
 /// What comes before an authority's key on an allowed-signers line: trust
@@ -134,11 +143,11 @@ pub fn trust_line_in(domain: &str, ca_pub_line: &str) -> String {
     format!("{} {}", trust_line_prefix(domain), key.join(" "))
 }
 
-/// One allowed-signers line per authority the service has started with, in
-/// the order they started, without repeats, from [`CAS_HISTORY_FILE`]. Empty
-/// before the first start. An authority an earlier development build kept
-/// in [`CA_PUB_FILE`] is never trusted: its private key sat in a plain file,
-/// so it counts as exposed.
+/// One allowed-signers line per authority `agent-sign trust install` has
+/// recorded, in the order recorded, without repeats, from
+/// [`CAS_HISTORY_FILE`]. Empty before the first `trust install`. An
+/// authority an earlier development build kept in [`CA_PUB_FILE`] is never
+/// trusted: its private key sat in a plain file, so it counts as exposed.
 pub fn trust_lines(keys_dir: &Path) -> Vec<String> {
     trust_lines_in(keys_dir, crate::attribution::AGENTS_DOMAIN)
 }
@@ -180,12 +189,12 @@ pub fn refuse_unprotected_key(keys_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Records a newly started authority: makes the keys folder private (0700),
-/// appends `ca_pub_line` with the time `now` (seconds) to
-/// [`CAS_HISTORY_FILE`], and writes it as the current [`CA_PUB_FILE`]. An
-/// authority an earlier development build left in [`CA_PUB_FILE`] is not
-/// carried over (see [`trust_lines`]). Returns the trust lines now in force
-/// for the agents' domain `domain` ([`trust_lines_in`]).
+/// Records an authority as trusted, for `agent-sign trust install` only
+/// (never a service's start: see the module documentation): makes the keys
+/// folder private (0700) and appends `ca_pub_line` with the time `now`
+/// (seconds) to [`CAS_HISTORY_FILE`], unless that key is already there.
+/// Returns the trust lines now in force for the agents' domain `domain`
+/// ([`trust_lines_in`]).
 pub fn record_authority(
     keys_dir: &Path,
     ca_pub_line: &str,
@@ -195,20 +204,35 @@ pub fn record_authority(
     fs::create_dir_all(keys_dir)?;
     fs::set_permissions(keys_dir, fs::Permissions::from_mode(0o700))?;
     let history = keys_dir.join(CAS_HISTORY_FILE);
+    let key: Vec<&str> = ca_pub_line.split_whitespace().take(2).collect();
+    let known = fs::read_to_string(&history)
+        .unwrap_or_default()
+        .lines()
+        .any(|l| l.split_whitespace().take(2).eq(key.iter().copied()));
+    if !known {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o644)
+            .open(&history)?;
+        let text = format!("{} {}\n", key.join(" "), utc_timestamp(now));
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(trust_lines_in(keys_dir, domain))
+}
+
+/// Writes this start's authority as the live key file [`CA_PUB_FILE`]
+/// (making the keys folder private, 0700): the only file a start writes
+/// about its authority besides the state lock. Not a trust entry.
+pub fn write_live_key(keys_dir: &Path, ca_pub_line: &str) -> std::io::Result<()> {
+    fs::create_dir_all(keys_dir)?;
+    fs::set_permissions(keys_dir, fs::Permissions::from_mode(0o700))?;
     let current = keys_dir.join(CA_PUB_FILE);
-    let mut file = fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .mode(0o644)
-        .open(&history)?;
-    let text = format!("{} {}\n", ca_pub_line.trim(), utc_timestamp(now));
-    file.write_all(text.as_bytes())?;
-    file.sync_all()?;
     let tmp = keys_dir.join(format!(".{CA_PUB_FILE}.new"));
     fs::write(&tmp, format!("{}\n", ca_pub_line.trim()))?;
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644))?;
-    fs::rename(&tmp, &current)?;
-    Ok(trust_lines_in(keys_dir, domain))
+    fs::rename(&tmp, &current)
 }
 
 /// `content` with its managed block's lines replaced by `lines`, or `None`
@@ -889,12 +913,35 @@ mod tests {
         let lines =
             record_authority(&keys, "ssh-ed25519 AAAAthird", 86_401, "agents.local").unwrap();
         assert_eq!(lines.len(), 2);
+        // DELIBERATE EVAL CHANGE (D2, 31 Oct 2026): recording an authority as
+        // trusted (`trust install`) no longer writes the live key file; the
+        // service's start does, through `write_live_key`. Setup only.
+        write_live_key(&keys, "ssh-ed25519 AAAAthird").unwrap();
         assert_eq!(
             fs::read_to_string(keys.join(CA_PUB_FILE)).unwrap(),
             "ssh-ed25519 AAAAthird\n"
         );
         let mode = fs::metadata(&keys).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn recording_the_same_authority_twice_appends_it_once_and_leaves_the_live_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let keys = dir.path().join("keys");
+        write_live_key(&keys, "ssh-ed25519 AAAAlive").unwrap();
+        record_authority(&keys, "ssh-ed25519 AAAAone comment", 1, "agents.local").unwrap();
+        let lines = record_authority(&keys, "ssh-ed25519 AAAAone", 2, "agents.local").unwrap();
+        assert_eq!(lines, [trust_line("ssh-ed25519 AAAAone")]);
+        assert_eq!(
+            fs::read_to_string(keys.join(CAS_HISTORY_FILE)).unwrap(),
+            "ssh-ed25519 AAAAone 1970-01-01T00:00:01Z\n"
+        );
+        assert_eq!(
+            fs::read_to_string(keys.join(CA_PUB_FILE)).unwrap(),
+            "ssh-ed25519 AAAAlive\n",
+            "recording trust never rewrites the live key file"
+        );
     }
 
     #[test]

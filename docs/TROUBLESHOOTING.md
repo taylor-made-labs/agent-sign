@@ -142,12 +142,17 @@ agent called the real git directly; see the README's limits.
   domain, such as plain `@agents.local`, no longer verify under them. Name
   a machine before its service first starts (`install.sh --machine`) to
   avoid this; see [Naming the machine](../README.md#naming-the-machine).
-- **Agent commits from before a restart show as unverified:** each start
-  of the service makes a new authority. Its block in your allowed-signers
-  file is rewritten at each start; if your file has no block (you added
-  `agent-sign trust-line`'s line by hand), run the installer again to add
-  one, or replace the line with everything `agent-sign trust-line` prints
-  now. If the block is there but out of date, restart the service.
+- **Agent commits show as unverified after a restart:** each start of the
+  service makes a new authority, and a start never changes what verifiers
+  trust. Run `agent-sign trust install`: it records the running service's
+  authority and rewrites agent-sign's block in your allowed-signers file
+  (`agent-sign doctor` says when this is needed). If your file has no block
+  (you added `agent-sign trust-line`'s line by hand), run the installer
+  again to add one, or replace the line with everything
+  `agent-sign trust-line` prints now.
+- **"another agent-signd is already running for ...":** only one service
+  runs per state folder (`~/.agent-sign`). Use the running one
+  (`agent-sign status`), or stop it before starting another.
 - **"agent-sign: no terminal and no agent mark, so this commit was made
   unsigned":** a commit with no terminal (your editor's commit button, a
   script) and no agent mark asked to be signed. agent-sign can't tell it

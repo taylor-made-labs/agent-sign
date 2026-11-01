@@ -1,6 +1,6 @@
 //! `agent-sign`: the command line for agent-sign.
 //!
-//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `verify`, `doctor`, `--version`, `--help`. Any other
+//! `agent-sign leases`, `status`, `revoke`, `trust-line`, `trust install`, `verify`, `doctor`, `--version`, `--help`. Any other
 //! arguments are treated as git calling it as `gpg.ssh.program`, exactly as
 //! `agent-sign` did, so `agent-sign` can be a link to this program. New setups
 //! point git at `agent-ssh-sign` instead.
@@ -39,6 +39,9 @@ fn main() -> ExitCode {
         }
         if first_arg == "trust-line" {
             return run_trust_line();
+        }
+        if first_arg == "trust" {
+            return run_trust(&args[2..]);
         }
         if first_arg == "verify" {
             return run_verify(&args[2..]);
@@ -84,6 +87,9 @@ fn print_help() {
         "  agent-sign trust-line                    (Print the allowed-signers line that trusts agents' signatures)"
     );
     println!(
+        "  agent-sign trust install                 (Trust the running service's authority: record it, update agent-sign's block)"
+    );
+    println!(
         "  agent-sign verify <rev>                  (Check a commit's signature, then say how its signer's name was established)"
     );
     println!(
@@ -94,28 +100,56 @@ fn print_help() {
     println!();
 }
 
+/// The agents' domain the user's config names (`[identity] machine`), and
+/// the state folder's keys folder.
+fn trust_setting() -> Result<(PathBuf, PathBuf, String), String> {
+    let state = agent_sign::paths::state_dir();
+    let keys = agent_sign::agents_ca::keys_dir_in(&state);
+    let settings = agent_sign::config::IdentityConfig::load_user()?;
+    Ok((state, keys, settings.domain()))
+}
+
+/// The allowed-signers lines for the authorities `agent-sign trust install`
+/// recorded, oldest first, then the running service's live authority if it
+/// isn't one of them, each scoped to `domain`. The live line comes only
+/// from a service that holds the state lock and wrote it this run
+/// (`agent_sign::state_lock::live_authority`), never from a key file left
+/// on disk.
+fn trust_lines_with_live(state: &Path, keys: &Path, domain: &str) -> Vec<String> {
+    let mut lines = agent_sign::agents_ca::trust_lines_in(keys, domain);
+    if let Some(live) = agent_sign::state_lock::live_authority(state) {
+        let line = agent_sign::agents_ca::trust_line_in(domain, &live);
+        if !lines.contains(&line) {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
 /// Prints the allowed-signers lines that trust the agents' certificate
 /// authorities for `*@agents.local` (or `*@<machine>.agents.local` when the
-/// user's config sets `[identity] machine`, as the service's own managed
-/// block does), one per authority the service has
-/// started with (it makes a new one, in memory, at each start), oldest
-/// first: added to the file git's `gpg.ssh.allowedSignersFile` names, they
-/// make every agent commit show as a Good signature for that agent's own
-/// principal, including commits certified before a restart.
+/// user's config sets `[identity] machine`, as agent-sign's managed block
+/// does): one per authority `agent-sign trust install` recorded, oldest
+/// first, so commits certified before a restart still verify, then the
+/// running service's live authority while it runs. Added to the file git's
+/// `gpg.ssh.allowedSignersFile` names, they make every agent commit show as
+/// a Good signature for that agent's own principal. Printing them changes
+/// no trust; `agent-sign trust install` writes it.
 fn run_trust_line() -> ExitCode {
-    let keys = agent_sign::agents_ca::keys_dir_in(&agent_sign::paths::state_dir());
-    let settings = match agent_sign::config::IdentityConfig::load_user() {
-        Ok(settings) => settings,
+    let (state, keys, domain) = match trust_setting() {
+        Ok(found) => found,
         Err(e) => {
             eprintln!("agent-sign: {e}");
             return ExitCode::from(1);
         }
     };
-    let lines = agent_sign::agents_ca::trust_lines_in(&keys, &settings.domain());
+    let lines = trust_lines_with_live(&state, &keys, &domain);
     if lines.is_empty() {
         eprintln!(
-            "agent-sign: no agents' certificate authority in {} yet. One is made each time the \
-             service starts: start it (`agent-signd`), then run this again.",
+            "agent-sign: no agents' certificate authority yet: no service is running for {}, \
+             and `agent-sign trust install` has recorded none in {}. Start the service \
+             (`agent-signd`), then run this again.",
+            state.display(),
             keys.display()
         );
         return ExitCode::from(1);
@@ -124,6 +158,119 @@ fn run_trust_line() -> ExitCode {
         println!("{line}");
     }
     ExitCode::SUCCESS
+}
+
+/// `agent-sign trust <install>`.
+fn run_trust(args: &[String]) -> ExitCode {
+    match args {
+        [cmd] if cmd == "install" => run_trust_install(),
+        _ => {
+            eprintln!("usage: agent-sign trust install");
+            ExitCode::from(2)
+        }
+    }
+}
+
+/// `agent-sign trust install`: the only thing that writes trust (decision
+/// D2, the suite PM, 31 Oct 2026). It records the running service's live
+/// authority in the authority history (`keys/agents_cas.pub`, append-only,
+/// once per key), and rewrites agent-sign's managed block in the file git's
+/// global `gpg.ssh.allowedSignersFile` names with every recorded authority,
+/// scoped to this machine's agents' domain, leaving the rest of the file as
+/// it was. The installer runs it once the service is up; run it again after
+/// the service restarts. A service's start never does this, so starting
+/// another service changes nothing a verifier trusts (P3).
+///
+/// Exits 1, saying why, when no service is running (nothing live to trust;
+/// the block still gets the recorded authorities), or when there is no
+/// managed block to write.
+fn run_trust_install() -> ExitCode {
+    use agent_sign::agents_ca::BlockUpdate;
+    let (state, keys, domain) = match trust_setting() {
+        Ok(found) => found,
+        Err(e) => {
+            eprintln!("agent-sign trust install: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let mut failed = false;
+    let live = agent_sign::state_lock::live_authority(&state);
+    let lines = match &live {
+        Some(line) => match agent_sign::agents_ca::record_authority(
+            &keys,
+            line,
+            agent_sign::agents_ca::now_secs(),
+            &domain,
+        ) {
+            Ok(lines) => {
+                println!(
+                    "Recorded the running service's certificate authority in {}",
+                    keys.join(agent_sign::agents_ca::CAS_HISTORY_FILE).display()
+                );
+                lines
+            }
+            Err(e) => {
+                eprintln!(
+                    "agent-sign trust install: the running service's authority can't be \
+                     recorded in {} ({e}), so nothing was trusted",
+                    keys.display()
+                );
+                return ExitCode::from(1);
+            }
+        },
+        None => {
+            eprintln!(
+                "agent-sign trust install: no agent-signd is running for {}, so there is no \
+                 live authority to trust. Start the service, then run this again.",
+                state.display()
+            );
+            failed = true;
+            agent_sign::agents_ca::trust_lines_in(&keys, &domain)
+        }
+    };
+    match agent_sign::agents_ca::global_allowed_signers_file() {
+        Some(file) => match agent_sign::agents_ca::update_allowed_signers(&file, &lines) {
+            Ok(BlockUpdate::Rewritten) => println!(
+                "Updated agent-sign's block in {}: it trusts {} authorities for *@{domain}",
+                file.display(),
+                lines.len()
+            ),
+            Ok(BlockUpdate::Unchanged) => println!(
+                "agent-sign's block in {} already trusts these {} authorities for *@{domain}",
+                file.display(),
+                lines.len()
+            ),
+            Ok(BlockUpdate::NoBlock) => {
+                eprintln!(
+                    "agent-sign trust install: {} has no agent-sign block, so nothing in it \
+                     was changed. Run the installer again, which adds the block, or add the \
+                     lines `agent-sign trust-line` prints yourself.",
+                    file.display()
+                );
+                failed = true;
+            }
+            Err(e) => {
+                eprintln!(
+                    "agent-sign trust install: agent-sign's block in {} can't be updated ({e})",
+                    file.display()
+                );
+                failed = true;
+            }
+        },
+        None => {
+            eprintln!(
+                "agent-sign trust install: git's global config names no \
+                 gpg.ssh.allowedSignersFile, so no verifier here reads the trust. Run the \
+                 installer again, which sets one up with agent-sign's block, then run this again."
+            );
+            failed = true;
+        }
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 /// `agent-sign verify <rev>`, in a repository: checks the commit's
@@ -516,6 +663,15 @@ fn truncate_str(s: &str, max_len: usize) -> String {
     }
 }
 
+/// Doctor's line for a running service whose authority no trust file
+/// holds yet (decision D2): said plainly, with the command that fixes it.
+fn say_live_authority_not_trusted_yet() {
+    println!(
+        "  \x1b[33m⚠\x1b[0m The running service's certificate authority isn't trusted yet: \
+         agents' commits it signs show as unverified until you run `agent-sign trust install`"
+    );
+}
+
 fn run_doctor() -> ExitCode {
     println!("\x1b[1m══════════════════════════════════════════════════\x1b[0m");
     println!("\x1b[1m            agent-sign Diagnostic Health Check          \x1b[0m");
@@ -617,25 +773,41 @@ fn run_doctor() -> ExitCode {
         warnings += 1;
     }
 
-    // 3. Check the agents' certificate authorities
-    let keys_dir = agent_sign::agents_ca::keys_dir_in(&agent_sign::paths::state_dir());
-    let trust = agent_sign::agents_ca::trust_lines(&keys_dir);
-    if !trust.is_empty() {
+    // 3. Check the agents' certificate authorities: the ones `agent-sign
+    // trust install` recorded, and the running service's live one, scoped
+    // to this machine's agents' domain as the managed block is.
+    let state_dir = agent_sign::paths::state_dir();
+    let keys_dir = agent_sign::agents_ca::keys_dir_in(&state_dir);
+    let domain = agent_sign::config::IdentityConfig::load_user()
+        .map(|s| s.domain())
+        .unwrap_or_else(|_| agent_sign::attribution::AGENTS_DOMAIN.to_string());
+    let recorded = agent_sign::agents_ca::trust_lines_in(&keys_dir, &domain);
+    let live = agent_sign::state_lock::live_authority(&state_dir)
+        .map(|l| agent_sign::agents_ca::trust_line_in(&domain, &l));
+    let trust = trust_lines_with_live(&state_dir, &keys_dir, &domain);
+    if !recorded.is_empty() {
         println!(
-            "  \x1b[32m✓\x1b[0m Agents' certificate authorities recorded: {} in {}",
-            trust.len(),
+            "  \x1b[32m✓\x1b[0m Agents' certificate authorities recorded by `agent-sign trust install`: {} in {}",
+            recorded.len(),
             keys_dir
                 .join(agent_sign::agents_ca::CAS_HISTORY_FILE)
                 .display()
         );
         passes += 1;
-    } else {
+    }
+    if live.is_some() {
         println!(
-            "  \x1b[31m✗\x1b[0m No agents' certificate authority recorded in {}",
+            "  \x1b[32m✓\x1b[0m The running service's certificate authority is live (made in its memory at start)"
+        );
+        passes += 1;
+    }
+    if trust.is_empty() {
+        println!(
+            "  \x1b[31m✗\x1b[0m No agents' certificate authority: no service is running, and none is recorded in {}",
             keys_dir.display()
         );
         println!(
-            "    Hint: Start the service (`agent-signd`): it makes one in memory at each start"
+            "    Hint: Start the service (`agent-signd`), then run `agent-sign trust install`"
         );
         failures += 1;
     }
@@ -686,10 +858,9 @@ fn run_doctor() -> ExitCode {
             );
             passes += 1;
             let content = fs::read_to_string(&allowed_path).unwrap_or_default();
-            let missing = trust
-                .iter()
-                .filter(|line| !content.lines().any(|l| l.trim() == line.as_str()))
-                .count();
+            let has = |line: &String| content.lines().any(|l| l.trim() == line.as_str());
+            let missing = trust.iter().filter(|line| !has(line)).count();
+            let live_missing = live.as_ref().is_some_and(|l| !has(l));
             let has_block = content
                 .lines()
                 .any(|l| l == agent_sign::agents_ca::BLOCK_BEGIN);
@@ -700,24 +871,30 @@ fn run_doctor() -> ExitCode {
                     "  \x1b[32m✓\x1b[0m It trusts agents' signatures ({} authorities{})",
                     trust.len(),
                     if has_block {
-                        ", in agent-sign's block, which the service keeps current"
+                        ", in agent-sign's block, which `agent-sign trust install` keeps current"
                     } else {
                         ""
                     }
                 );
                 passes += 1;
             } else {
-                println!(
-                    "  \x1b[33m⚠\x1b[0m It doesn't trust {missing} of the agents' {} authorities: their commits show as unverified",
-                    trust.len()
-                );
+                if live_missing {
+                    say_live_authority_not_trusted_yet();
+                }
+                let older = missing - usize::from(live_missing);
+                if older > 0 {
+                    println!(
+                        "  \x1b[33m⚠\x1b[0m It doesn't trust {older} of the {} recorded agents' authorities: commits they certified show as unverified",
+                        recorded.len()
+                    );
+                }
                 if has_block {
                     println!(
-                        "    Hint: Restart the service: it rewrites agent-sign's block at start"
+                        "    Hint: Run `agent-sign trust install`: it rewrites agent-sign's block"
                     );
                 } else {
                     println!(
-                        "    Hint: Run the installer again: it adds a block the service keeps current"
+                        "    Hint: Run the installer again: it adds a block that `agent-sign trust install` keeps current"
                     );
                 }
                 warnings += 1;
@@ -731,6 +908,12 @@ fn run_doctor() -> ExitCode {
         }
     } else {
         println!("  \x1b[33m⚠\x1b[0m gpg.ssh.allowedSignersFile is not configured in git");
+        if live.is_some() {
+            say_live_authority_not_trusted_yet();
+            println!(
+                "    Hint: Run the installer again: it sets one up with agent-sign's block, which `agent-sign trust install` keeps current"
+            );
+        }
         warnings += 1;
     }
 
