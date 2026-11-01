@@ -436,6 +436,16 @@ impl World {
         (a.to_string(), c.to_string())
     }
 
+    /// DELIBERATE EVAL CHANGE (D2, 31 Oct 2026): `agent-sign trust install`,
+    /// the only thing that writes trust now that a service's start doesn't
+    /// (the installer runs it once the service is up). Its exit status isn't
+    /// checked here: the tests' own assertions say what trust must result.
+    fn trust_install(&self) -> Output {
+        let mut cmd = self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-sign")));
+        cmd.args(["trust", "install"]);
+        run_within(cmd, "agent-sign trust install")
+    }
+
     /// `agent-sign trust-line` (run as the user whose service this is).
     fn trust_line_output(&self) -> Output {
         self.cmd(Path::new(env!("CARGO_BIN_EXE_agent-sign")))
@@ -610,6 +620,9 @@ fn the_trust_line_and_the_managed_block_are_scoped_to_the_machine() {
     fs::write(&allowed, format!("{before}{BLOCK_BEGIN}\n{BLOCK_END}\n")).unwrap();
     w.name_allowed_signers_file(&allowed);
     w.start_service();
+    // DELIBERATE EVAL CHANGE (D2, 31 Oct 2026): a service's start no longer
+    // writes trust; `agent-sign trust install` does. Setup only.
+    w.trust_install();
 
     let trust = w.trust_lines();
     assert!(!trust.trim().is_empty(), "trust-line printed nothing");
