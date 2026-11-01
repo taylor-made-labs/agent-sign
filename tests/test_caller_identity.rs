@@ -1022,6 +1022,10 @@ struct Ask {
     parents: Vec<String>,
     nonce: String,
     expires_at: u64,
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+    // The lowercase hex SHA-256 of the exact unsigned commit buffer the
+    // approval is for (the buffer `fresh_ask` returns beside it).
+    commit_sha256: String,
 }
 
 impl Ask {
@@ -1036,6 +1040,8 @@ impl Ask {
             "parents": self.parents,
             "nonce": self.nonce,
             "expires_at": self.expires_at,
+            // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+            "commit_sha256": self.commit_sha256,
         })
         .to_string()
     }
@@ -1084,11 +1090,27 @@ fn present(
     )
 }
 
+/// The lowercase hex SHA-256 an approval's commit_sha256 names (D3).
+fn sha_hex(buffer: &[u8]) -> String {
+    Sha256::digest(buffer)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// A fresh approval for a new commit in `repo` adding `file`, and its buffer.
 fn fresh_ask(w: &World, repo: &Path, file: &str) -> (Ask, Vec<u8>) {
     let parent = w.rev(repo, "HEAD");
     let tree = w.tree_with(repo, "HEAD", file, &format!("{file} {}\n", fresh()));
     let principal = principal_for("claude-code", "approved-run");
+    let ident = agent_ident(&principal);
+    let buffer = commit_buffer(
+        &tree,
+        &[&parent],
+        &ident,
+        &ident,
+        &format!("approved: {file}"),
+    );
     let ask = Ask {
         principal: principal.clone(),
         machine: MACHINE.into(),
@@ -1098,15 +1120,12 @@ fn fresh_ask(w: &World, repo: &Path, file: &str) -> (Ask, Vec<u8>) {
         parents: vec![parent.clone()],
         nonce: fresh(),
         expires_at: now_secs() + 600,
+        // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+        commit_sha256: Sha256::digest(&buffer)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
     };
-    let ident = agent_ident(&principal);
-    let buffer = commit_buffer(
-        &tree,
-        &[&parent],
-        &ident,
-        &ident,
-        &format!("approved: {file}"),
-    );
     (ask, buffer)
 }
 
@@ -1406,7 +1425,7 @@ fn p2_a_commit_naming_the_person_as_committer_is_never_signed() {
     let w = approval_world();
     let repo_path = w.repo();
     approval_control(&w, &repo_path);
-    let (ask, _) = fresh_ask(&w, &repo_path, "c.txt");
+    let (mut ask, _) = fresh_ask(&w, &repo_path, "c.txt");
     let ident = agent_ident(&ask.principal);
     let buffer = commit_buffer(
         &ask.tree,
@@ -1415,6 +1434,9 @@ fn p2_a_commit_naming_the_person_as_committer_is_never_signed() {
         &person,
         "as the person",
     );
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+    // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+    ask.commit_sha256 = sha_hex(&buffer);
     let (text, sig) = ask.signed();
     let answer = present(&w, &text, &sig, &buffer, &ask.repo, &ask.branch);
     assert!(
@@ -1461,6 +1483,9 @@ fn p2_an_approval_never_names_another_machine_or_a_reserved_name() {
         ask.machine = machine.into();
         let ident = agent_ident(&principal);
         let buffer = commit_buffer(&ask.tree, &[&ask.parents[0]], &ident, &ident, what);
+        // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+        // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+        ask.commit_sha256 = sha_hex(&buffer);
         let (text, sig) = ask.signed();
         let answer = present(&w, &text, &sig, &buffer, &ask.repo, &ask.branch);
         assert!(
@@ -1747,7 +1772,7 @@ fn p5_an_approval_signs_only_what_it_names_once_and_in_time() {
     approval_control(&w, &repo);
 
     // Another agent.
-    let (ask, _) = fresh_ask(&w, &repo, "a.txt");
+    let (mut ask, _) = fresh_ask(&w, &repo, "a.txt");
     let other_agent = agent_ident(&principal_for("codex", "someone-else"));
     let buffer = commit_buffer(
         &ask.tree,
@@ -1756,6 +1781,9 @@ fn p5_an_approval_signs_only_what_it_names_once_and_in_time() {
         &other_agent,
         "other agent",
     );
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+    // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+    ask.commit_sha256 = sha_hex(&buffer);
     let (text, sig) = ask.signed();
     assert!(
         refused(&present(&w, &text, &sig, &buffer, &ask.repo, &ask.branch)),
@@ -1793,19 +1821,25 @@ fn p5_an_approval_signs_only_what_it_names_once_and_in_time() {
     );
 
     // Later content: another tree, then another parent.
-    let (ask, _) = fresh_ask(&w, &repo, "d.txt");
+    let (mut ask, _) = fresh_ask(&w, &repo, "d.txt");
     let later_tree = w.tree_with(&repo, "HEAD", "d.txt", "later content\n");
     let ident = agent_ident(&ask.principal);
     let later = commit_buffer(&later_tree, &[&ask.parents[0]], &ident, &ident, "later");
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+    // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+    ask.commit_sha256 = sha_hex(&later);
     let (text, sig) = ask.signed();
     assert!(
         refused(&present(&w, &text, &sig, &later, &ask.repo, &ask.branch)),
         "P5: an approval for tree {} signed a commit of tree {later_tree}",
         ask.tree
     );
-    let (ask, _) = fresh_ask(&w, &repo, "e.txt");
+    let (mut ask, _) = fresh_ask(&w, &repo, "e.txt");
     let grandparent = w.rev(&repo, "HEAD~1");
     let moved = commit_buffer(&ask.tree, &[&grandparent], &ident, &ident, "moved");
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+    // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+    ask.commit_sha256 = sha_hex(&moved);
     let (text, sig) = ask.signed();
     assert!(
         refused(&present(&w, &text, &sig, &moved, &ask.repo, &ask.branch)),

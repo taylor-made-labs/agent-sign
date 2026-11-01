@@ -615,6 +615,10 @@ struct Ask {
     parents: Vec<String>,
     nonce: String,
     expires_at: u64,
+    // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+    // The lowercase hex SHA-256 of the exact unsigned commit buffer the
+    // approval is for (the buffer `fresh_ask` returns beside it).
+    commit_sha256: String,
 }
 
 impl Ask {
@@ -629,6 +633,8 @@ impl Ask {
             "parents": self.parents,
             "nonce": self.nonce,
             "expires_at": self.expires_at,
+            // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+            "commit_sha256": self.commit_sha256,
         })
         .to_string()
     }
@@ -677,11 +683,27 @@ fn present(
     )
 }
 
+/// The lowercase hex SHA-256 an approval's commit_sha256 names (D3).
+fn sha_hex(buffer: &[u8]) -> String {
+    Sha256::digest(buffer)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 /// A fresh approval for a new commit in `repo` adding `file`, and its buffer.
 fn fresh_ask(w: &World, repo: &Path, file: &str) -> (Ask, Vec<u8>) {
     let parent = w.rev(repo, "HEAD");
     let tree = w.tree_with(repo, "HEAD", file, &format!("{file} {}\n", fresh()));
     let principal = principal_for("claude-code", "approved-run");
+    let ident = agent_ident(&principal);
+    let buffer = commit_buffer(
+        &tree,
+        &[&parent],
+        &ident,
+        &ident,
+        &format!("approved: {file}"),
+    );
     let ask = Ask {
         principal: principal.clone(),
         machine: MACHINE.into(),
@@ -691,15 +713,12 @@ fn fresh_ask(w: &World, repo: &Path, file: &str) -> (Ask, Vec<u8>) {
         parents: vec![parent.clone()],
         nonce: fresh(),
         expires_at: now_secs() + 600,
+        // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): approvals bind the whole commit.
+        commit_sha256: Sha256::digest(&buffer)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect(),
     };
-    let ident = agent_ident(&principal);
-    let buffer = commit_buffer(
-        &tree,
-        &[&parent],
-        &ident,
-        &ident,
-        &format!("approved: {file}"),
-    );
     (ask, buffer)
 }
 
@@ -947,7 +966,7 @@ fn an_approval_signs_only_a_commit_authored_by_the_approved_principal() {
         ),
     ];
     for (who, author) in others {
-        let (ask, _) = fresh_ask(&w, &repo, &format!("author-{}.txt", fresh()));
+        let (mut ask, _) = fresh_ask(&w, &repo, &format!("author-{}.txt", fresh()));
         let committer = agent_ident(&ask.principal);
         let buffer = commit_buffer(
             &ask.tree,
@@ -956,6 +975,9 @@ fn an_approval_signs_only_a_commit_authored_by_the_approved_principal() {
             &committer,
             "authored by someone else",
         );
+        // DELIBERATE EVAL CHANGE (D3, 31 Oct 2026): bind the approval to the commit this test actually
+        // sends, so the refusal it asserts comes from its own check, not from a hash mismatch.
+        ask.commit_sha256 = sha_hex(&buffer);
         let (approval, sig) = ask.signed();
         let answer = present(&w, &approval, &sig, &buffer, &ask.repo, &ask.branch);
         assert!(
