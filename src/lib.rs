@@ -17,8 +17,6 @@ compile_error!(
 );
 
 pub mod accounts;
-pub mod act_cli;
-pub mod acts;
 pub mod agents_ca;
 pub mod approval;
 pub mod attestation;
@@ -33,27 +31,15 @@ pub mod git_place;
 pub mod guardrails;
 pub mod hardening;
 pub mod interceptor;
-pub mod issuer_openbao;
-pub mod kernel_facts;
+pub mod keychain_ca;
 pub mod launch;
-pub mod launch_approval;
-#[cfg(target_os = "linux")]
-pub mod launch_client;
-#[cfg(target_os = "linux")]
-pub mod launcher;
 pub mod lease;
 pub mod multiplexer;
 pub mod paths;
 pub mod protocol;
 pub mod repo_info;
 pub mod session;
-#[cfg(target_os = "linux")]
-pub mod session_runner;
-#[cfg(target_os = "linux")]
-pub mod slot_fs;
 pub mod ssh_sign;
 pub mod state_lock;
-pub mod system_config;
-pub mod systemd_port;
 pub mod verify;
 pub mod work;

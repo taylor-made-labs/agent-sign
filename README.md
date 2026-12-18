@@ -1,5 +1,7 @@
 # agent-sign
 
+[![CI](https://github.com/taylor-made-labs/agent-sign/actions/workflows/ci.yml/badge.svg)](https://github.com/taylor-made-labs/agent-sign/actions/workflows/ci.yml)
+
 **AI agents commit and sign as themselves, never as you.** Each agent
 session gets its own short-lived certificate (12 hours), so its commits are
 authored, committed and signed by that agent's own identity, such as
@@ -22,10 +24,12 @@ you anything. It runs on macOS and Linux, laptops and servers alike.
 - **Only names you allow.** Well-known agents are allowed out of the box;
   any other agent name has to be listed first, and your own name never can
   be ([Allowed agent names](#allowed-agent-names)).
-- **No private key on disk.** Each agent session's signing key, and the
-  certificate authority that vouches for it, live only in the service's
-  memory, never in a file. On Linux, other programs of your account can't
-  read that memory either.
+- **No private key on disk.** Each agent session's signing key lives only in
+  the service's memory, never in a plain file. By default the certificate
+  authority is also ephemeral in memory (`ca_storage = "memory"`); set
+  `ca_storage = "keychain"` under `[identity]` to persist the CA seed in
+  macOS Keychain or Linux Secret Service across restarts and reboots. On
+  Linux, other programs of your account can't read the service's memory either.
 - **Your own signing is routed.** The installer points git's
   `gpg.ssh.program` at agent-sign's signing program, which passes your own
   signatures on to your signer (1Password, a hardware key, `ssh-keygen`)
@@ -43,13 +47,10 @@ agent your key) are worse. agent-sign also adds local guardrails for agents
 that cooperate: no agent commits on `main`, no changes to CI workflows or
 key files, a rate limit.
 
-**Status: pre-release (0.1.0).** Its author uses it daily on macOS for every
-agent commit, and Mac support stays first-class. On Linux it builds and
-passes its tests, runs as a systemd user service, and is now being put to
-real use on servers (see [Linux](#linux)). There are no downloadable
-releases yet: you build it from source. When there are, each archive carries
-signed build provenance; [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md#checking-a-download)
-shows how to check it.
+**Status: v0.2.0.** Used daily on macOS and Linux for agent commits, with
+prebuilt release archives carrying signed GitHub build provenance
+([docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md#checking-a-download)
+shows how to verify a download) and source builds via Cargo.
 
 ## How it works
 
@@ -266,16 +267,26 @@ signature, for its own principal only:
 
 (On a named machine the lines start `*@<machine>.agents.local`.)
 
-The service makes a new certificate authority, in memory, each time it
-starts, and keeps it for as long as it runs. **A start never changes what
-verifiers trust**: only `agent-sign trust install` does. It adds the
-running service's authority to `~/.agent-sign/keys/agents_cas.pub` (with
-the date; earlier ones stay) and rewrites the lines between those two
-markers with one line per recorded authority (what `agent-sign trust-line`
-prints), so commits certified before a restart still verify. It never
-changes anything outside the markers. The installer runs it once the
-service is up, so a fresh install needs nothing more; after the service
-restarts (a reboot, an upgrade), run `agent-sign trust install` again, and
+The service holds a local OpenSSH certificate authority. By default
+(`ca_storage = "memory"`), it makes a fresh authority in memory on every start
+so zero private key material is persisted anywhere. If you want the same
+authority to survive restarts and reboots without re-running `trust install`,
+opt into OS keychain persistence in `~/.agent-sign/config.toml`:
+
+```toml
+[identity]
+ca_storage = "keychain"   # macOS Keychain or Linux Secret Service (`secret-tool`)
+```
+
+In either mode, **a start never changes what verifiers trust**: only
+`agent-sign trust install` does. It adds the running service's authority to
+`~/.agent-sign/keys/agents_cas.pub` (with the date; earlier ones stay) and
+rewrites the lines between those two markers with one line per recorded
+authority (what `agent-sign trust-line` prints), so commits certified before a
+restart still verify. It never changes anything outside the markers. The
+installer runs it once the service is up, so a fresh install needs nothing
+more; with `ca_storage = "memory"`, run `agent-sign trust install` again after
+a restart (with `ca_storage = "keychain"`, you only run it once).
 `agent-sign doctor` says when it's needed. Only one service runs per state
 folder: a second `agent-signd` for the same `~/.agent-sign` stops at once,
 without touching it.
@@ -458,28 +469,20 @@ These are the next steps; see [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST
 
 This is planned, not built.
 
-- **agent-sign in its own account (top priority, in progress).** An option
-  to run agent-sign as an OS account of its own that agents can't touch, on
-  macOS and Linux, with each agent's identity from the trusted program that
-  started it or from your approval, so an agent's name is proven rather than
-  claimed (see [What a signature proves](#what-a-signature-proves)). The
-  zero-setup default stays as it is.
-- **The authority in a vault.** Certificates are made through a small
-  interface (`CertificateIssuer`). Today its only implementation keeps the
-  authority in the service's memory. The next is OpenBao's SSH engine, as
-  an option, so that the authority lasts across restarts, each machine can
-  check the others' agents, and cloud sessions with no long-running service
-  can get certificates too.
-- **Signing only what you committed to.** Before signing, agent-sign will
-  ask a decision service whether this commit, by this agent session,
-  follows from what you approved (your plan, its scope). It refuses
-  anything that doesn't. The decision comes from a verified logic (the
-  NMMS sequent calculus in [lean-nmms](https://github.com/taylor-made-labs/lean-nmms)),
-  with a model trained on your own feedback only where judgment is needed.
-  An agent identity comes first because every such check needs to know who
-  acted.
-- **Verified on GitHub too.** Agents push and sign through their own GitHub
-  account rather than yours.
+- **Persistent authority in the OS keychain (shipped) & external vaults (planned):**
+  Certificates are issued through a small `CertificateIssuer` trait. Today it
+  supports ephemeral in-memory CAs (`ca_storage = "memory"`) and persistent OS
+  keychain CAs (`ca_storage = "keychain"` on macOS Keychain / Linux Secret
+  Service), with external PKI vaults (such as OpenBao) cleanly pluggable
+  behind the same trait.
+- **Hardware-isolated sandboxes:** Pair `agent-signd` on the host with a
+  microVM/container sandbox such as **Docker Sandboxes (`sbx`)** so your
+  personal SSH/GPG/1Password keys never exist inside the agent's environment
+  at all (see [Strong isolation with microVMs or containers](#strong-isolation-with-microvms-or-containers)).
+- **Verified on GitHub too:** GitHub's web UI currently verifies plain SSH
+  public keys rather than OpenSSH `cert-authority` chains, so agent commits
+  verify via `git log --show-signature` and CI (`agent-sign verify`) while
+  showing clearly unverified on GitHub until a human reviews and merges.
 
 ## Install
 
@@ -501,17 +504,22 @@ Then open a new terminal and check the setup:
 agent-sign doctor
 ```
 
-## Servers: system mode
+## Strong isolation with microVMs or containers
 
-On a shared server, agent-sign can run in accounts of its own, so that the
-agents' account can't change it: its service and launcher run as `agent-sign` and
-`agent-launch`, each launched session runs in an account of its own, agents'
-certificates come from an authority kept in OpenBao, and the only trust file
-that counts is root's. A one-time script, `scripts/sitting/agent-sign-sitting.sh`,
-sets it up; without `/etc/agent-sign/system.toml`, nothing changes. It is built
-and tested but not yet installed on a real machine. See
-[docs/INSTALL.md](docs/INSTALL.md#servers-system-mode) and
-[docs/system-mode.md](docs/system-mode.md).
+Running an AI coding agent in the same OS user account as your terminal is
+convenient for attribution and avoiding Touch ID prompts, but as noted in
+[What a signature proves](#what-a-signature-proves), a same-account process is
+not a hostile-process security boundary.
+
+To turn `agent-sign` into a real security boundary without building a custom
+sandbox, run your coding agent inside a microVM or container (such as
+**Docker Sandboxes (`sbx`)** or a dev container) where:
+1. Your personal SSH keys, `~/.gnupg`, and 1Password / `SSH_AUTH_SOCK` are
+   **never mounted** into the sandbox — so the agent physically cannot sign as
+   you.
+2. Only `agent-signd`'s Unix socket (`~/.agent-sign/daemon.sock`) is exposed to
+   the sandbox (via `AGENT_SIGN_SOCKET`), letting the agent commit and sign
+   strictly under its own short-lived `@agents.local` certificate.
 
 ## Your first agent commit
 
@@ -661,92 +669,6 @@ attach a debugger to it, not even the program that started it. Only the
 administrator (root) can. If the service can't turn this protection on, it
 doesn't start, rather than make keys other programs could read.
 
-## Signed acts
-
-agent-sign can sign, and check, the exact bytes of an **act**: any statement that something happened or was decided
-(role-commitments' role assignments are the first user). It signs as one of three signers and says who signed from the
-trust file and the certificate alone, never from text in the signature. It knows identities and keys; it never knows
-what an act means.
-
-| signer | how it signs | identity |
-|---|---|---|
-| an agent | `agent-sign act sign [--payload-file ABS]`, inside a session launched with `agent-sign launch --agent <name> --identity agent:<id> -- ...`; the service signs with the session's in-memory key and attaches the session's certificate | `agent:<id>`, given by whoever launched the session; nothing in the session can choose or change it. A session launched without `--identity` signs no acts |
-| Taylor (a person) | `agent-sign act sign --assigner person:taylor --trust-file ABS` outside any session, through the person's own ssh-agent (`SSH_AUTH_SOCK`); the key never reaches agent-sign | `person:taylor`, because the trust file lists that key |
-| the launcher | `agent-sign act sign --assigner harness:launcher`, outside any session; the service signs | `harness:launcher` |
-
-The bytes are 1 to 65536 long, from standard input or the file, and the signature is an SSH signature in the namespace
-`agent-sign/act/1`, so a git commit signature, a credential or anything else is another domain and never an act. The
-output is one JSON object, `{schema, signature, certificate}` (an assigner's certificate is `null`).
-
-**Check**: `agent-sign act verify --format json --trust-file ABS [--now UNIX]` reads `{"payload_b64", "signature"}` on
-standard input and prints `{verified, signer, kind, reason, detail, trust_sha256}`. Exit 0 only when verified, 1 for any
-other verdict about a signature, 2 when the check cannot run (no, relative or bad trust file). `kind` is `agent` or
-`assigner`; `trust_sha256` is the digest of the exact trust-file bytes read. The reasons are `ok, bad_signature,
-wrong_namespace, untrusted_key, untrusted_authority, outside_window, revoked, no_act_identity, malformed, stale,
-no_trust_file, error`.
-
-**Trust file** (`agent-sign/acts-trust/1`; `#` comments and blank lines are ignored). After the header line: `authority
-<domain> <public key line>` (a certificate authority for agents' sessions), `assigner <person:..|harness:..> <public key
-line>`, `revoked <identity>`, and `revoked-key SHA256:<fingerprint>` (one key alone, named as `ssh-keygen -l` prints
-it). A file with another header, an unknown word, a malformed line, one key for two identities, or a key listed under
-two kinds is refused whole. `act verify` and `act sign` also refuse a trust file or a payload file that is a symbolic
-link or that is writable by its group or by everyone (verify: exit 2, reason `error`, with the cause; sign: non-zero,
-nothing printed); `chmod go-w` it. `agent-sign act trust-lines` prints the running service's `authority` and
-`assigner harness:launcher` lines; add Taylor's key and any `revoked` lines by hand.
-
-**The launcher's identity never changes, its key does.** The launcher's key is new at each start, and its identity stays
-exactly `harness:launcher` (role-commitments' assigner policy names that identity, so it can't change on every restart).
-Each key has its own id on its trust line, its fingerprint as the last word, and a comment above the line marks the
-current one:
-
-```
-# current launcher key (made when this service started, unix time 1793800000); an older one is revoked alone with: revoked-key SHA256:...
-assigner harness:launcher ssh-ed25519 AAAA... SHA256:...
-```
-
-Keep the old lines in the trust file so old acts still verify, and add `revoked-key <fingerprint>` for any old key you
-want to stop trusting: the current key keeps working.
-
-**Credential**: `agent-sign act credential` (inside an identified session) prints a fresh signature over the time, in
-the namespace `agent-sign/credential/1`, which is how a session shows a consumer who it is; `agent-sign act
-verify-credential` checks it (stale after 300 s, or dated more than 60 s ahead). Only agents have credentials. The
-service stamps the time and builds the bytes, so a session can't pick what it signs in that domain.
-
-**Settings** (`~/.agent-sign/config.toml`; off by default, and a repository's `.agent-sign.toml` can't change them):
-
-```toml
-[acts]
-enabled = true
-launcher_assigner = "memory"   # the launcher's key is made in memory at each start and written nowhere
-```
-
-`"openbao"` is the planned second home for the launcher's key (system mode); this version refuses to start with it
-rather than quietly keep the key elsewhere. No setting names a key file. Each start makes a new authority and a new
-launcher key, so the trust file is remade (`act trust-lines`) after a restart, and signatures from before the restart
-stop verifying against it.
-
-**What this does not give you.** In one-account mode, any process of the service's account outside a session can have the
-launcher sign (the same limit as launching a session): the launcher's signature vouches for the machine's launcher, not
-for a person. Taylor's key stays in his own ssh-agent, and a launched session can't reach it
-(fix round 1, F1): the session has no `SSH_AUTH_SOCK`, `SSH_AGENT_PID` or `GPG_AGENT_INFO`; `~/.ssh`, `~/.1password`,
-`~/.gnupg` and `/run/user/<uid>` are hidden behind empty folders; a seccomp filter refuses creating any Unix-domain
-socket (so no path, abstract name or custom location can be connected to), and `io_uring`; and only the session's channel
-is passed on as a descriptor. `act sign --assigner ...` also refuses to run in a session, judged from the process (a
-session channel held under any name, a user namespace of its own, bubblewrap as the first process), not from the
-environment, and before any agent is touched. The cost: a program in a session can't use Unix sockets of its own
-(`socketpair`, pipes and TCP work). One account is still one account: a process outside any session can reach Taylor's
-agent, as it always could. System mode takes no `--identity` and has no acts yet: the
-launcher, not the caller, must decide a session's identity there, and a root-owned trust file with the launcher's key in
-OpenBao is the sitting that follows (the three `system_*` tests, which are `#[ignore]`d until then).
-
-## How this fits
-
-agent-sign signs git commits and acts and keeps leases: "may this agent sign on this branch until it is merged". The lease
-decision is the same kind of decision as role-commitments' ("what may this holder do in this work, until it is done"), made
-a second time in the signer. **The lease decision is moving to role-commitments, and agent-sign will keep only
-enforcement**: signing what it is told is allowed, in its sandbox, and saying who signed. Leases are unchanged by signed
-acts and still work as described below; the migration is its own thread.
-
 ## Leases
 
 | Setting in `~/.agent-sign/config.toml`, under `[security]` | Default | What it does |
@@ -819,9 +741,7 @@ session can write `.git/config`, a worktree's config or an `includeIf`, and
 with it name an authority it made itself):
 
 1. `--allowed-signers <file>`, which a gate should pass.
-2. In system mode (`/etc/agent-sign/system.toml` exists), always
-   `/etc/agent-sign/allowed_signers`, whatever any git config says.
-3. Otherwise `gpg.ssh.allowedSignersFile` from git's **global** config, else
+2. Otherwise `gpg.ssh.allowedSignersFile` from git's **global** config, else
    its **system** config (read from outside any repository, with
    `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS` and the like removed). It must
    be an absolute path to a readable file.

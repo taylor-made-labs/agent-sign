@@ -75,44 +75,6 @@ use std::process::ExitCode;
 
 use crate::attribution::KNOWN_AGENTS;
 
-/// Where the system config lives. Its existence alone means system mode.
-pub const SYSTEM_CONFIG: &str = "/etc/agent-sign/system.toml";
-
-/// The system config's path: [`SYSTEM_CONFIG`], or, in a debug test build
-/// only (the `test-authenticator` feature, like `AGENT_SIGN_TEST_ACCOUNTS`),
-/// `AGENT_SIGN_TEST_SYSTEM_CONFIG`, because tests can't write `/etc`.
-/// `scripts/check-binary-clean.sh` refuses to install a program that
-/// contains that name.
-#[cfg(feature = "test-authenticator")]
-pub fn system_config_path() -> PathBuf {
-    std::env::var_os("AGENT_SIGN_TEST_SYSTEM_CONFIG")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(SYSTEM_CONFIG))
-}
-
-/// The system config's path: [`SYSTEM_CONFIG`].
-#[cfg(not(feature = "test-authenticator"))]
-pub fn system_config_path() -> PathBuf {
-    PathBuf::from(SYSTEM_CONFIG)
-}
-
-/// The system config, if one exists (anything at its path counts, a link
-/// or an unreadable file included): then this machine is in system mode,
-/// and one-account launch is refused.
-pub fn system_config() -> Option<PathBuf> {
-    let path = system_config_path();
-    path.symlink_metadata().is_ok().then_some(path)
-}
-
-/// Why one-account launch is refused when `path` exists.
-pub fn system_mode_refusal(path: &Path) -> String {
-    format!(
-        "one-account launch is refused: a system config exists at {}, so this machine is in \
-         system mode, where each session must run under an account of its own; nothing was run",
-        path.display()
-    )
-}
-
 /// The `AGENT_SIGN_*` settings a session keeps: where the service is, the
 /// real git, the signing program, and how long to wait for the service.
 pub const KEPT_SETTINGS: [&str; 4] = ["SOCKET", "REAL_GIT", "BIN", "CONNECT_WAIT_MS"];
@@ -340,46 +302,9 @@ pub fn working_copy_refusal(writable: &[PathBuf], home: &Path, state: &Path) -> 
 
 /// Runs the launcher (see the module documentation) and returns its exit
 /// status: the program's, or 1 when no session was started.
-///
-/// In system mode (a system config exists) the session never runs in this
-/// account: the request goes to the launcher, which runs it in a slot
-/// account of its own ([`crate::launch_client`]).
 #[cfg(target_os = "linux")]
 pub fn run(agent: &str, program: &OsStr, args: &[OsString]) -> ExitCode {
-    run_with_identity(agent, None, program, args)
-}
-
-/// [`run`], and when `identity` is given (`agent:<name>`), the session also
-/// signs acts as that identity ([`crate::acts`]). The identity is checked
-/// here before anything starts, and again by the service. System mode takes
-/// none: there the launcher, not the caller, would have to decide it, and
-/// that is not built.
-#[cfg(target_os = "linux")]
-pub fn run_with_identity(
-    agent: &str,
-    identity: Option<&str>,
-    program: &OsStr,
-    args: &[OsString],
-) -> ExitCode {
-    if let Some(identity) = identity
-        && let Err(why) = crate::acts::check_agent_identity(identity)
-    {
-        eprintln!("agent-sign launch: {why}; nothing was run");
-        return ExitCode::from(1);
-    }
-    if let Some(path) = system_config() {
-        if identity.is_some() {
-            eprintln!(
-                "agent-sign launch: --identity is not available in system mode ({} exists): the \
-                 launcher, not the caller, must decide a session's act identity, and that is not \
-                 built; nothing was run",
-                path.display()
-            );
-            return ExitCode::from(1);
-        }
-        return crate::launch_client::run(&path, agent, program, args);
-    }
-    match linux::run(agent, identity, program, args) {
+    match linux::run(agent, program, args) {
         Ok(code) => code,
         Err(why) => {
             eprintln!("agent-sign launch: {why}");
@@ -391,18 +316,7 @@ pub fn run_with_identity(
 /// Off Linux there are no PID namespaces, so no session could be kept apart
 /// from other processes: nothing is run, and nothing pretends otherwise.
 #[cfg(not(target_os = "linux"))]
-pub fn run(agent: &str, program: &OsStr, args: &[OsString]) -> ExitCode {
-    run_with_identity(agent, None, program, args)
-}
-
-/// See the Linux [`run_with_identity`]: off Linux nothing is run.
-#[cfg(not(target_os = "linux"))]
-pub fn run_with_identity(
-    _agent: &str,
-    _identity: Option<&str>,
-    _program: &OsStr,
-    _args: &[OsString],
-) -> ExitCode {
+pub fn run(_agent: &str, _program: &OsStr, _args: &[OsString]) -> ExitCode {
     eprintln!(
         "agent-sign launch: no attested session on this system: it has no PID namespaces, so \
          agent-sign can't keep a launched session apart from other processes. Nothing was run. \
@@ -492,7 +406,6 @@ mod linux {
     /// which must stay open for the session's life.
     fn start_session(
         agent: &str,
-        identity: Option<&str>,
     ) -> Result<(String, std::os::fd::OwnedFd, std::os::unix::net::UnixStream), String> {
         let socket = crate::protocol::client_socket_path();
         let mut reg = crate::protocol::connect_waiting(&socket, crate::protocol::connect_wait())
@@ -502,15 +415,9 @@ mod linux {
                     socket.display()
                 )
             })?;
-        let req = match identity {
-            Some(identity) => serde_json::to_string(&Request::LaunchActSession {
-                agent: agent.to_string(),
-                identity: identity.to_string(),
-            }),
-            None => serde_json::to_string(&Request::LaunchSession {
-                agent: agent.to_string(),
-            }),
-        }
+        let req = serde_json::to_string(&Request::LaunchSession {
+            agent: agent.to_string(),
+        })
         .map_err(|e| e.to_string())?;
         reg.write_all(format!("{req}\n").as_bytes())
             .map_err(|e| format!("couldn't ask the service for a session ({e})"))?;
@@ -577,12 +484,7 @@ mod linux {
         Ok(read)
     }
 
-    pub(super) fn run(
-        agent: &str,
-        identity: Option<&str>,
-        program: &OsStr,
-        args: &[OsString],
-    ) -> Result<ExitCode, String> {
+    pub(super) fn run(agent: &str, program: &OsStr, args: &[OsString]) -> Result<ExitCode, String> {
         // Before anything is held: nothing of this account outside a session
         // may take the registration or the channel out of this process.
         // SAFETY: prctl with these arguments only changes this process's
@@ -594,15 +496,12 @@ mod linux {
         // connection, say) stay out of the session: only the channel and
         // the sandbox's own filter, both opened below, are passed on.
         close_inherited_on_exec();
-        if crate::act_cli::session_evidence(false).is_some() {
+        if crate::session::Channel::from_env().is_some() {
             return Err(
                 "a launched session can't launch another session: only a process outside any \
                  sandbox does. Nothing was run"
                     .into(),
             );
-        }
-        if let Some(path) = system_config() {
-            return Err(system_mode_refusal(&path));
         }
         let bwrap = find_bwrap().ok_or(
             "bubblewrap (bwrap) isn't installed, and a session never runs without its sandbox; \
@@ -655,7 +554,7 @@ mod linux {
             new_session: !interactive,
         };
 
-        let (principal, channel, _registration) = start_session(agent, identity)?;
+        let (principal, channel, _registration) = start_session(agent)?;
         crate::session::clear_cloexec(channel.as_raw_fd())
             .map_err(|e| format!("couldn't hand the session its channel ({e})"))?;
         let mut env = scrubbed_env(std::env::vars_os());

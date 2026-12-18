@@ -457,7 +457,7 @@ mkdir -p "$KEYS_DIR"
 chmod 700 "$CONFIG_DIR"
 chmod 700 "$KEYS_DIR"
 
-VERSION="v0.1.0"
+VERSION="v0.2.0"
 REPO="taylor-made-labs/agent-sign"
 INSTALLED_FROM_RELEASE=false
 

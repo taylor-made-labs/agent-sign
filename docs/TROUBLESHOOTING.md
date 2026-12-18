@@ -97,28 +97,6 @@ The wrapper prints why, starting `[agent-git]`.
 | `Security Policy Violation: ... forbidden path` | The commit changes a path in `forbidden_paths` (CI workflows, key files). | Commit that change yourself from your terminal. |
 | `Agent commit changes N lines, more than the limit you set` | You set `max_diff_lines`, and the commit changes more lines than that. (There's no limit by default.) | Split the commit, or commit with `AGENT_SIGN_ALLOW_LARGE_DIFF=1`. |
 
-## Servers in system mode
-
-These apply only where `/etc/agent-sign/system.toml` exists (see
-[Servers: system mode](INSTALL.md#servers-system-mode)). Start with
-`agent-sign doctor`; it prints `ping: ok` when the service answers and
-`authority: OpenBao CA matches the trust file` when the certificate authority
-OpenBao reports is the one in root's trust file.
-
-| What you see | What it means and what to do |
-|---|---|
-| `agent-sign launch` says the launcher didn't answer | The launcher isn't running. `systemctl status agent-launchd.socket agent-launchd.service`; its log is `journalctl -u agent-launchd`. The sitting script starts both. |
-| `launch` says this machine is in system mode and nothing was run | One-account launch is refused once `system.toml` exists. Use the launcher; to go back to one account, run the sitting with `--undo`. |
-| `launch` is refused for your account | Only accounts in `[launcher] people_accounts` may launch by asking. The agents' account may not, on purpose. |
-| `launch` says every slot is in use | All N slots hold a session, or are still ending. Wait, or run the sitting again with a larger `--slots`. |
-| `launch` refuses the agent name | Use a built-in name (`claude-code`, `codex`, `gemini-cli`), or list it under `[identity] allowed_agents` in `system.toml`. A person's name is never allowed. |
-| `authority:` line shows a mismatch | OpenBao's certificate authority is not the one in `/etc/agent-sign/allowed_signers`. The service signs nothing until they match. Don't edit the trust file; find out why the authority changed, then run the sitting again. |
-| `ping` fails, or the service log says it can't log in to OpenBao | `journalctl -u agent-signd`. Check OpenBao is up and unsealed, the stored login is in `/etc/credstore.encrypted/`, and `[authority]` in `system.toml` is right. Plain-path questions still work with the login missing; every signature is refused. |
-| A commit shows unverified on the server | The agents' git must take its trust file from `/etc/gitconfig` (`git config --show-origin gpg.ssh.allowedSignersFile`). The sitting removes the agents' own setting. |
-| A session's commits didn't come back | Look in `/var/lib/agent-launch/sessions.log` (root only) and the slot's `trash/`: a finished session's folder always goes to the Trash, never deleted. `agent-sign launch --collect <session>` fetches bundles for a session whose caller had gone. |
-| A session ended with work "left" | The end check wants everything committed. Uncommitted or untracked files, stashes and merges in progress stay in the Trash folder, and are not returned. |
-| `agent-signd` won't start as another account | In system mode it runs only as the account named in `[service] account` (`agent-sign`). Start it with `systemctl`, not by hand. |
-
 ## Your fingerprint (or 1Password) is asked for on every agent commit
 
 The agent isn't running agent-sign's wrapper as `git`. In the agent's shell:

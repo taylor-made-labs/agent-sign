@@ -166,9 +166,7 @@ use agent_sign::attestation::{Attestation, Isolation};
 use agent_sign::attribution::{AgentIdentity, IdentityPolicy};
 use agent_sign::commit_approval::{ApprovalStore, CommitmentsKey};
 use agent_sign::config::{ApprovalMode, Config};
-use agent_sign::kernel_facts::{
-    Judgement, KernelFacts, LiveSlot, Liveness, RegistrationAsked, SlotBinding, SlotPolicy,
-};
+use agent_sign::keychain_ca::{CaStorage, OsKeychain, load_or_create_ca};
 use agent_sign::lease::{Coverage, LeaseEngine, LeasePolicy, WorkToCheck};
 use agent_sign::protocol::{
     PendingInfo, RUN_TOKEN_LIFETIME, Request, Response, default_socket_path, send_response,
@@ -250,39 +248,9 @@ struct DaemonState {
     launched: HashSet<String>,
     /// `~/.agent-sign/sessions.log`.
     session_log: agent_sign::session::SessionLog,
-    /// Whether this is system mode (`/etc/agent-sign/system.toml` exists; see
-    /// `agent_sign::system_config`). Then the service never runs git in, or
-    /// reads, a caller's repository: its checks use only what a request says.
+    /// Always `false` in single-user mode (retained as a clean seam for lease work checks).
     system: bool,
-    /// System mode: the kernel's facts callers are judged by
-    /// (`agent_sign::kernel_facts`). `None` in one-account mode, where they
-    /// are never consulted.
-    kernel: Option<Arc<dyn KernelFacts>>,
-    /// System mode: which account registers sessions, and the slots.
-    slots: Option<SlotPolicy>,
-    /// System mode: uids no slot account may have: the service's own and
-    /// the people's accounts read at start (root and the launcher's are
-    /// added at each registration).
-    never_slot_uids: Vec<u32>,
-    /// System mode: the leases each live session obtained, by session id (a
-    /// lease the service granted because that session asked, or the one it
-    /// shares with another live session). `end_session` revokes them, so a
-    /// lease ends with its session and the next session on the same
-    /// repository and branch needs its own (review finding F4). Empty in
-    /// one-account mode, where a lease's work ends it instead. Memory only:
-    /// a session cannot outlive the service, and for that the service ends
-    /// every lease it finds in `leases.json` when it starts in system mode
-    /// (`run_daemon`), so a crash or restart does not leave one for the next
-    /// session to inherit.
     session_leases: HashMap<String, Vec<String>>,
-    /// Signed acts (`[acts] enabled`): `None` when off, the default.
-    acts: Option<ActsService>,
-}
-
-/// What the service holds when signed acts are on (`agent_sign::acts`).
-struct ActsService {
-    /// The launcher's assigner key, in memory only, made anew at each start.
-    launcher: agent_sign::acts::LauncherKey,
 }
 
 /// A session agent-sign's launcher started (see the module documentation).
@@ -293,24 +261,12 @@ struct LiveSession {
     identity: AgentIdentity,
     /// What its certificates record: the launcher, its uid, its isolation.
     attestation: Attestation,
-    /// The service's end of the session's channel (one-account mode). A
-    /// slot session has none: it is known by its uid and unit.
+    /// The service's end of the session's channel.
     channel: Option<OwnedFd>,
-    /// System mode: the slot, its account's uid and its unit.
-    slot: Option<SlotBinding>,
-    /// The uid its log lines record: the launcher's in one-account mode,
-    /// the slot account's in system mode.
+    /// The uid its log lines record.
     uid: u32,
     /// Set when the launcher's registration closed.
     ended: AtomicBool,
-    /// The identity `agent:<name>` its launcher gave it for signing acts
-    /// (`launch --identity`), or `None`: such a session signs no acts. Set
-    /// once, at launch; nothing the session says changes it.
-    act_identity: Option<String>,
-    /// The session's act signing key and its certificate for
-    /// `act_identity`: made on first use, memory only, dropped when the
-    /// session ends.
-    act_signer: Mutex<Option<SessionSigner>>,
 }
 
 /// Who is on the other end of a connection: decided by how it came in,
@@ -542,60 +498,42 @@ fn run_setup() -> Result<(), Box<dyn std::error::Error>> {
 fn start_authority(
     base_dir: &Path,
     lock: &mut agent_sign::state_lock::StateLock,
+    ca_storage: CaStorage,
+    machine: Option<&str>,
 ) -> Result<AgentsCa, Box<dyn std::error::Error>> {
     let keys_dir = agent_sign::agents_ca::keys_dir_in(base_dir);
     agent_sign::agents_ca::refuse_unprotected_key(&keys_dir)?;
-    let ca = AgentsCa::generate(&agent_sign::agents_ca::hostname());
+    let host = agent_sign::agents_ca::hostname();
+    let (ca, created_in_keychain) = match ca_storage {
+        CaStorage::Memory => (AgentsCa::generate(&host), None),
+        CaStorage::Keychain => {
+            let (ca, created) = load_or_create_ca(&OsKeychain, machine, &host)
+                .map_err(|e| format!("failed to initialize OS keychain CA: {e}"))?;
+            (ca, Some(created))
+        }
+    };
     let line = ca.public_key_openssh();
     agent_sign::agents_ca::write_live_key(&keys_dir, &line)?;
     lock.record_live_authority(&line)?;
-    // New this start, so nothing trusts it yet.
-    eprintln!(
-        "[agent-signd] made this start's agents' certificate authority in memory; it isn't \
-         trusted yet: run `agent-sign trust install` to trust it"
-    );
+    match created_in_keychain {
+        None => eprintln!(
+            "[agent-signd] made this start's agents' certificate authority in memory; it isn't \
+             trusted yet: run `agent-sign trust install` to trust it"
+        ),
+        Some(true) => eprintln!(
+            "[agent-signd] created agents' certificate authority in the OS keychain; run \
+             `agent-sign trust install` once to trust it"
+        ),
+        Some(false) => eprintln!(
+            "[agent-signd] loaded persistent agents' certificate authority from the OS keychain"
+        ),
+    }
     Ok(ca)
-}
-
-/// Everything system mode checks before the service touches its state
-/// folder or opens its socket, in this order (docs/system-mode.md, sections
-/// 1, 4 and 5): a warning that `config.toml` (and `--config`) is ignored,
-/// since the service reads `system.toml` alone; the account (it runs as
-/// `[service] account` and no other); the issuer (OpenBao's alone; a file
-/// with no `[authority] issuer = "openbao"` stops the service); and the
-/// settings themselves. Returns the config the service runs with and the
-/// OpenBao settings. The error is the reason, for the log.
-fn start_system_mode(
-    system: &agent_sign::system_config::Active,
-    custom_config: Option<&Path>,
-) -> Result<(Config, agent_sign::system_config::OpenBaoSettings), String> {
-    let own_config = agent_sign::paths::state_dir().join("config.toml");
-    if own_config.symlink_metadata().is_ok() {
-        eprintln!(
-            "[agent-signd] system mode: {} is ignored; the service reads only {}",
-            own_config.display(),
-            system.path.display()
-        );
-    }
-    if let Some(path) = custom_config {
-        eprintln!(
-            "[agent-signd] system mode: --config {} is ignored; the service reads only {}",
-            path.display(),
-            system.path.display()
-        );
-    }
-    // SAFETY: geteuid takes no arguments and can't fail.
-    let euid = unsafe { libc::geteuid() };
-    system.config.check_runs_as(euid, &system.path)?;
-    let openbao = system.config.openbao(&system.path)?;
-    let config = system.config.to_config(&system.path)?;
-    Ok((config, openbao))
 }
 
 fn run_status(custom_socket: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
     let socket_path = custom_socket
         .map(PathBuf::from)
-        .or_else(agent_sign::system_config::client_socket)
         .unwrap_or_else(default_socket_path);
     if !socket_path.exists() {
         println!(
@@ -642,50 +580,13 @@ fn run_daemon(
     allow_main: bool,
     auto_approve: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Read and check the config before touching the key or the socket, so a
-    // bad value stops the service without disturbing a running one. A
-    // system.toml decides the mode: with one, the service reads that file
-    // alone, and only as the account it names (`start_system_mode`); a file
-    // that doesn't read stops the service, never falls back to a laptop's.
-    let system = match agent_sign::system_config::active() {
-        Ok(system) => system,
-        Err(e) => {
-            eprintln!("[agent-signd] refusing to start: {e}");
-            std::process::exit(1);
-        }
-    };
-    let (mut config, openbao) = match &system {
-        Some(system) => match start_system_mode(system, custom_config) {
-            Ok((config, openbao)) => (config, Some(openbao)),
-            Err(e) => {
-                eprintln!("[agent-signd] refusing to start: {e}");
-                std::process::exit(1);
-            }
-        },
-        None => {
-            let config = if let Some(cfg_path) = custom_config {
-                Config::load_from_file(cfg_path)?
-            } else {
-                // A setting that doesn't read (a misspelt approval mode, say)
-                // would otherwise fall back to the defaults without a word.
-                Config::check_file_in_home(&agent_sign::paths::home_dir())?;
-                Config::try_load(None)?
-            };
-            (config, None)
-        }
-    };
-    // System mode's sockets, when systemd made them: taken now, while no
-    // other thread runs (the variables naming them are removed).
-    let activated = if system.is_some() {
-        match activated_sockets() {
-            Ok(activated) => activated,
-            Err(e) => {
-                eprintln!("[agent-signd] refusing to start: {e}");
-                std::process::exit(1);
-            }
-        }
+    let mut config = if let Some(cfg_path) = custom_config {
+        Config::load_from_file(cfg_path)?
     } else {
-        None
+        // A setting that doesn't read (a misspelt approval mode, say)
+        // would otherwise fall back to the defaults without a word.
+        Config::check_file_in_home(&agent_sign::paths::home_dir())?;
+        Config::try_load(None)?
     };
     let max_ceiling = config.security.max_ceiling_duration()?;
     let idle_limit = config.security.idle_limit_duration()?;
@@ -721,11 +622,7 @@ fn run_daemon(
     let config_path = custom_config
         .map(Path::to_path_buf)
         .unwrap_or_else(|| agent_sign::paths::state_dir().join("config.toml"));
-    let (human_name, human_email) = if system.is_some() {
-        (None, None)
-    } else {
-        agent_sign::config::human_set_in_file(&config_path)
-    };
+    let (human_name, human_email) = agent_sign::config::human_set_in_file(&config_path);
     // A failed read stops the service here, before its socket exists: run
     // with no accounts, it would certify an agent under any account holder's
     // name (31 Oct 2026 follow-up, item 3).
@@ -838,42 +735,23 @@ fn run_daemon(
             std::process::exit(1);
         }
     };
-    // In system mode the issuer is OpenBao's alone: the in-memory authority
-    // is never made, so no failure can fall back to a local key
-    // (`system_issuer`). Plain-path questions are answered either way.
-    let ca: Box<dyn CertificateIssuer> = match (&openbao, &system) {
-        (Some(settings), Some(system)) => system_issuer(settings, &system.config),
-        _ => Box::new(start_authority(&base_dir, &mut state_lock)?),
-    };
+    let ca: Box<dyn CertificateIssuer> = Box::new(start_authority(
+        &base_dir,
+        &mut state_lock,
+        config.identity.ca_storage,
+        config.identity.machine.as_deref(),
+    )?);
 
     let socket_path = custom_socket
         .map(PathBuf::from)
-        .or_else(|| system.as_ref().map(|s| s.config.service.socket.clone()))
         .unwrap_or_else(default_socket_path);
 
-    // Remove a stale socket, only after the state lock is held, so a second
-    // service for this state can't delete a live service's socket. (A
-    // `--socket` outside the state folder, shared by services for different
-    // state folders, isn't covered by this lock.) Sockets systemd made are
-    // left alone.
-    let launcher_socket_path = system
-        .as_ref()
-        .map(|s| s.config.service.launcher_socket.clone());
-    if activated.is_none() {
-        for path in std::iter::once(&socket_path).chain(launcher_socket_path.as_ref()) {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-            }
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-                // In system mode the sockets' folder belongs to the sitting
-                // and the socket units (root's, shared with the launcher):
-                // not ours to chmod.
-                if system.is_none() {
-                    fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
-                }
-            }
-        }
+    if socket_path.exists() {
+        let _ = fs::remove_file(&socket_path);
+    }
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)?;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
 
     if allow_main {
@@ -882,14 +760,7 @@ fn run_daemon(
 
     let effective_auto_approve = auto_approve || config.security.auto_approve;
 
-    // Beside the socket on a laptop (the state folder). In system mode the
-    // socket is in /run, which is gone at reboot: the leases stay in the
-    // state folder.
-    let storage_path = if system.is_some() {
-        Some(base_dir.join("leases.json"))
-    } else {
-        socket_path.parent().map(|p| p.join("leases.json"))
-    };
+    let storage_path = socket_path.parent().map(|p| p.join("leases.json"));
     let policy = LeasePolicy {
         mode: config.security.lease_mode,
         scope: config.security.lease_scope,
@@ -920,49 +791,13 @@ fn run_daemon(
             (ApprovalMode::DeviceOwner, false) => "you approve each lease",
         }
     );
-    // Signed acts: off unless the user's config turns them on. The launcher's
-    // assigner key is made here, in memory, and is the only home this
-    // version has for it.
-    let acts = if config.acts.enabled {
-        if system.is_some() {
-            eprintln!("[agent-signd] refusing to start: signed acts are not built for system mode");
-            std::process::exit(1);
-        }
-        match config.acts.launcher_home() {
-            "memory" => {
-                eprintln!(
-                    "[agent-signd] acts: on; the launcher's assigner key is made in memory at \
-                     this start and written nowhere, so `agent-sign act trust-lines` is new after \
-                     every restart"
-                );
-                Some(ActsService {
-                    launcher: agent_sign::acts::LauncherKey::generate(),
-                })
-            }
-            other => {
-                eprintln!(
-                    "[agent-signd] refusing to start: [acts] launcher_assigner = {other:?} is not \
-                     built in this version (the OpenBao home for the launcher's key comes with \
-                     the system-mode sitting); use \"memory\" or leave acts off"
-                );
-                std::process::exit(1);
-            }
-        }
-    } else {
-        eprintln!("[agent-signd] acts: off ([acts] enabled isn't true)");
-        None
-    };
     let state = Arc::new(Mutex::new(DaemonState {
         lease_engine: LeaseEngine::new_with_storage(policy, storage_path),
         ca,
         signers: SessionSigners::default(),
         identity,
         _config: config,
-        config_file: if system.is_some() {
-            None
-        } else {
-            custom_config.map(Path::to_path_buf)
-        },
+        config_file: custom_config.map(Path::to_path_buf),
         valid_tokens: HashMap::new(),
         run_tokens: HashMap::new(),
         approval,
@@ -974,51 +809,14 @@ fn run_daemon(
         sessions: HashMap::new(),
         launched,
         session_log,
-        system: system.is_some(),
-        kernel: system.as_ref().map(|_| agent_sign::kernel_facts::kernel()),
-        slots: system.as_ref().map(|s| SlotPolicy {
-            launcher_account: s.config.launcher.account.clone(),
-            account_prefix: s.config.slots.account_prefix.clone(),
-            count: s.config.slots.count,
-        }),
-        never_slot_uids: {
-            // SAFETY: getuid takes no arguments and can't fail.
-            let mut uids = vec![unsafe { libc::getuid() }];
-            uids.extend(accounts.iter().map(|a| a.uid));
-            uids
-        },
+        system: false,
         session_leases: HashMap::new(),
-        acts,
     }));
 
-    // Every lease's work, checked now and then, off any commit's path. Not
-    // in system mode: that check is a git run in the lease's repository.
-    if system.is_none() {
+    // Every lease's work, checked now and then, off any commit's path.
+    {
         let state = Arc::clone(&state);
         std::thread::spawn(move || sweep_finished_work(&state));
-    }
-
-    // System mode: no session outlives the service, and the record of which
-    // lease belongs to which session is in memory, so a lease still in
-    // `leases.json` at start may belong to a session that died with the
-    // service (a crash, a restart) and would be inherited by the next one on
-    // the same repository and branch, its device-owner approval with it
-    // (review finding F4). Every lease ends here, saved to the file; a plain
-    // caller asks again, which costs one request (or one prompt under
-    // `approval = "device-owner"`).
-    if system.is_some() {
-        let mut st = state.lock().unwrap();
-        match st.lease_engine.revoke_all_durable() {
-            Ok(0) => {}
-            Ok(n) => eprintln!(
-                "[agent-signd] system mode: ended {n} lease(s) left from before this start, \
-                 since a session cannot outlive the service"
-            ),
-            Err(e) => {
-                eprintln!("[agent-signd] refusing to start: {e}");
-                std::process::exit(1);
-            }
-        }
     }
 
     // Leases that cover more than one repository can no longer be granted;
@@ -1029,56 +827,8 @@ fn run_daemon(
         eprintln!("[agent-signd] {note}");
     }
 
-    let (listener, launcher_listener) = match activated {
-        Some((daemon, launcher)) => {
-            eprintln!(
-                "[agent-signd] system mode: serving the sockets systemd made (daemon and \
-                 launcher)"
-            );
-            (daemon, Some(launcher))
-        }
-        None => {
-            let listener = UnixListener::bind(&socket_path)?;
-            // In system mode every caller is judged by the uid the kernel
-            // reports, so the socket is for everyone, as the socket unit
-            // makes it (docs/system-mode.md, section 1).
-            let mode = if system.is_some() { 0o666 } else { 0o600 };
-            fs::set_permissions(&socket_path, fs::Permissions::from_mode(mode))?;
-            let launcher = match &launcher_socket_path {
-                Some(path) => {
-                    let l = UnixListener::bind(path)?;
-                    // Made by the service itself, it can't be given to the
-                    // launcher's group; the uid check decides either way.
-                    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-                    eprintln!(
-                        "[agent-signd] system mode: the launcher-only socket is {}",
-                        path.display()
-                    );
-                    Some(l)
-                }
-                None => None,
-            };
-            (listener, launcher)
-        }
-    };
-
-    if let Some(launcher_listener) = launcher_listener {
-        let state = Arc::clone(&state);
-        let limit = ConnectionLimit::new(MAX_LAUNCHER_CONNECTIONS, MAX_LAUNCHER_CONNECTIONS);
-        std::thread::spawn(move || {
-            for stream in launcher_listener.incoming() {
-                match stream {
-                    Ok(s) => {
-                        let state = Arc::clone(&state);
-                        spawn_connection("launcher", &limit, s, move |s, _slot| {
-                            serve_launcher(s, state)
-                        });
-                    }
-                    Err(e) => eprintln!("Launcher socket accept error: {e}"),
-                }
-            }
-        });
-    }
+    let listener = UnixListener::bind(&socket_path)?;
+    fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
 
     println!("agent-signd running on {}", socket_path.display());
     #[cfg(feature = "test-authenticator")]
@@ -1092,13 +842,7 @@ fn run_daemon(
             Ok(s) => {
                 let state_clone = Arc::clone(&state);
                 spawn_connection("main", &limit, s, move |mut s, slot| {
-                    // Who is asking is decided before the request is read.
-                    match identify(&state_clone, &s) {
-                        Ok(caller) => handle_client(&mut s, state_clone, caller, slot),
-                        Err(message) => {
-                            let _ = send_response(&mut s, &Response::Error { message });
-                        }
-                    }
+                    handle_client(&mut s, state_clone, Caller::Plain, slot)
                 });
             }
             Err(e) => {
@@ -1181,13 +925,6 @@ const MAX_CONNECTIONS: usize = 256;
 /// handful; 64 is several times more. In one-account mode every caller is
 /// the one account, and this is the cap that applies.
 const MAX_CONNECTIONS_PER_UID: usize = 64;
-
-/// The most connections the launcher-only socket serves at once. Only the
-/// launcher's account is served there, and each live session keeps one open
-/// as its registration (the slots are at most a few dozen), so 64 is more
-/// than the launcher ever holds. The memory bound is as for
-/// [`MAX_CONNECTIONS`], with a 64 KiB line limit here: 64 x 64 KiB = 4 MiB.
-const MAX_LAUNCHER_CONNECTIONS: usize = 64;
 
 /// The most connections one launched session's channel serves at once
 /// (one-account mode): a session's git runs commit a few at a time.
@@ -1365,31 +1102,15 @@ fn handle_client(
         Request::Ping => Response::Pong,
         Request::LaunchSession { agent } => {
             // The connection stays open as the session's registration.
-            launch_session(stream, &state, &agent, None, slot);
+            launch_session(stream, &state, &agent, slot);
             return;
         }
-        Request::LaunchActSession { agent, identity } => {
-            launch_session(stream, &state, &agent, Some(&identity), slot);
-            return;
-        }
-        Request::SignAct { payload_b64, kind } => sign_act(&state, &caller, &payload_b64, kind),
-        Request::SignActAsLauncher { payload_b64 } => {
-            sign_act_as_launcher(&state, stream, &payload_b64)
-        }
-        Request::ActTrustLines => act_trust_lines(&state),
-        Request::RegisterSession { .. } => Response::Error {
-            message: "sessions are registered only on the launcher-only socket, by the \
-                      launcher's account"
-                .into(),
-        },
         Request::SessionIdentity => match &caller {
             Caller::Session(session) => Response::SessionIdentity {
                 identity: session.identity.clone(),
             },
             Caller::Plain => Response::Error {
-                message: "not a launched session: only a launched session (a stream over its \
-                          own channel, or in system mode a process of its slot account in its \
-                          unit) has a session identity"
+                message: "not a launched session: only a launched session has a session identity"
                     .into(),
             },
         },
@@ -2401,385 +2122,6 @@ fn check_plain_commit(
     }
 }
 
-/// System mode's certificate issuer (docs/system-mode.md, section 5): the
-/// OpenBao adapter, wired in at build step 2. It still fails closed: while
-/// the login isn't loaded (`$CREDENTIALS_DIRECTORY`, which the unit's
-/// `LoadCredentialEncrypted=` sets) or the settings can't be used, a closed
-/// stand-in refuses every signature; and the adapter itself signs nothing
-/// until OpenBao's authority matches the root-owned trust file. Never the
-/// in-memory authority. The first check against OpenBao runs in the
-/// background, so an OpenBao that is down never delays the start.
-fn system_issuer(
-    settings: &agent_sign::system_config::OpenBaoSettings,
-    system: &agent_sign::system_config::SystemConfig,
-) -> Box<dyn CertificateIssuer> {
-    let closed = |why: String| -> Box<dyn CertificateIssuer> {
-        eprintln!(
-            "[agent-signd] system mode: every signature is refused: {why}; plain-path questions \
-             are answered"
-        );
-        Box::new(agent_sign::system_config::ClosedIssuer::new(format!(
-            "system mode: nothing is signed: {why}"
-        )))
-    };
-    let Some(credentials) = std::env::var_os("CREDENTIALS_DIRECTORY").filter(|v| !v.is_empty())
-    else {
-        return closed(
-            "the OpenBao login isn't loaded ($CREDENTIALS_DIRECTORY isn't set; the service's \
-             unit loads it with LoadCredentialEncrypted=)"
-                .into(),
-        );
-    };
-    let adapter = agent_sign::issuer_openbao::Settings {
-        address: settings.address.clone(),
-        resolve: settings.resolve.clone().unwrap_or_default(),
-        ca_cert: PathBuf::from(&settings.ca_cert),
-        mount: settings.mount.clone(),
-        role: settings.role.clone(),
-        machine: system.machine.clone(),
-        trust_file: system.service.trust_file.clone(),
-        credentials_dir: PathBuf::from(credentials),
-    };
-    match agent_sign::issuer_openbao::OpenBaoIssuer::new(&adapter) {
-        Err(why) => closed(why),
-        Ok(issuer) => {
-            eprintln!(
-                "[agent-signd] system mode: the issuer is OpenBao ({}, mount {}, role {})",
-                settings.address, settings.mount, settings.role
-            );
-            let issuer = Arc::new(issuer);
-            let checking = Arc::clone(&issuer);
-            std::thread::spawn(move || match checking.ready() {
-                Ok(()) => eprintln!(
-                    "[agent-signd] system mode: OpenBao's certificate authority matches the trust \
-                     file; launched sessions' commits are signed through it"
-                ),
-                Err(why) => eprintln!(
-                    "[agent-signd] system mode: OpenBao can't sign yet: {why}. It is tried again \
-                     at each signature"
-                ),
-            });
-            Box::new(SharedIssuer(issuer))
-        }
-    }
-}
-
-/// The OpenBao adapter, shared with the background check `system_issuer`
-/// starts.
-struct SharedIssuer(Arc<agent_sign::issuer_openbao::OpenBaoIssuer>);
-
-impl CertificateIssuer for SharedIssuer {
-    fn public_key_openssh(&self) -> String {
-        self.0.public_key_openssh()
-    }
-
-    fn issue(
-        &self,
-        principal: &str,
-        subject: &ed25519_dalek::VerifyingKey,
-        now: u64,
-        attestation: Option<&Attestation>,
-    ) -> Result<ssh_key::Certificate, String> {
-        self.0.issue(principal, subject, now, attestation)
-    }
-}
-
-/// System mode's two sockets, when systemd made them and started this
-/// service with them (`LISTEN_PID`, `LISTEN_FDS`, `LISTEN_FDNAMES`): the
-/// ordinary one named `daemon` and the launcher-only one named `launcher`
-/// (`FileDescriptorName=` in `agent-signd.socket` and
-/// `agent-signd-launcher.socket`). `Ok(None)` when systemd passed none to
-/// this process: the service then makes them itself. An error when it passed
-/// anything but exactly those two listening Unix stream sockets, since a
-/// socket of unknown purpose must never be served as either. The variables
-/// are removed, so no program the service runs inherits them; this runs
-/// before any other thread exists.
-#[cfg(target_os = "linux")]
-fn activated_sockets() -> Result<Option<(UnixListener, UnixListener)>, String> {
-    use std::os::fd::{FromRawFd, RawFd};
-    let Ok(pid) = std::env::var("LISTEN_PID") else {
-        return Ok(None);
-    };
-    if pid.trim().parse::<u32>().ok() != Some(std::process::id()) {
-        return Ok(None);
-    }
-    let count: usize = std::env::var("LISTEN_FDS")
-        .ok()
-        .and_then(|n| n.trim().parse().ok())
-        .ok_or("systemd set LISTEN_PID but no readable LISTEN_FDS")?;
-    let names: Vec<String> = std::env::var("LISTEN_FDNAMES")
-        .unwrap_or_default()
-        .split(':')
-        .map(str::to_string)
-        .collect();
-    // SAFETY: called at start, before this process starts any thread, so
-    // nothing reads the environment meanwhile.
-    unsafe {
-        std::env::remove_var("LISTEN_PID");
-        std::env::remove_var("LISTEN_FDS");
-        std::env::remove_var("LISTEN_FDNAMES");
-    }
-    let mut daemon = None;
-    let mut launcher = None;
-    for i in 0..count {
-        let fd = 3 + i as RawFd;
-        let name = names.get(i).map(String::as_str).unwrap_or("");
-        let option = |opt: libc::c_int| -> Option<libc::c_int> {
-            let mut value: libc::c_int = 0;
-            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
-            // SAFETY: getsockopt writes at most `len` bytes into `value`.
-            let rc = unsafe {
-                libc::getsockopt(
-                    fd,
-                    libc::SOL_SOCKET,
-                    opt,
-                    &mut value as *mut libc::c_int as *mut libc::c_void,
-                    &mut len,
-                )
-            };
-            (rc == 0).then_some(value)
-        };
-        if option(libc::SO_DOMAIN) != Some(libc::AF_UNIX)
-            || option(libc::SO_TYPE) != Some(libc::SOCK_STREAM)
-            || option(libc::SO_ACCEPTCONN) != Some(1)
-        {
-            return Err(format!(
-                "systemd passed descriptor {fd} ({name:?}), which isn't a listening Unix stream \
-                 socket"
-            ));
-        }
-        // SAFETY: systemd passed this descriptor to this process, and
-        // nothing else here owns it.
-        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-        // SAFETY: fcntl on the descriptor just taken.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-        let slot = match name {
-            "daemon" => &mut daemon,
-            "launcher" => &mut launcher,
-            other => {
-                return Err(format!(
-                    "systemd passed a socket named {other:?}; the service takes only `daemon` \
-                     and `launcher`"
-                ));
-            }
-        };
-        if slot.is_some() {
-            return Err(format!("systemd passed two sockets named {name:?}"));
-        }
-        *slot = Some(UnixListener::from(owned));
-    }
-    match (daemon, launcher) {
-        (Some(d), Some(l)) => Ok(Some((d, l))),
-        _ => Err(
-            "systemd passed sockets, but not both `daemon` and `launcher` (agent-signd.socket \
-             and agent-signd-launcher.socket)"
-                .into(),
-        ),
-    }
-}
-
-/// No socket activation off Linux.
-#[cfg(not(target_os = "linux"))]
-fn activated_sockets() -> Result<Option<(UnixListener, UnixListener)>, String> {
-    Ok(None)
-}
-
-/// Who is on the other end of a connection on the ordinary socket. In
-/// one-account mode always the plain path (a session comes in over its
-/// channel instead). In system mode, by the kernel's facts alone
-/// (`agent_sign::kernel_facts::judge`): a registered session only when the
-/// uid, the unit's cgroup and the live process all match; an error, and no
-/// answer to the request, when the process that connected is gone (or the
-/// kernel wouldn't say). The facts are read without the state lock; the
-/// sessions are matched under it.
-fn identify(state: &Arc<Mutex<DaemonState>>, stream: &UnixStream) -> Result<Caller, String> {
-    let kernel = state.lock().unwrap().kernel.clone();
-    let Some(kernel) = kernel else {
-        return Ok(Caller::Plain);
-    };
-    let facts = kernel
-        .peer(stream)
-        .map_err(|e| format!("couldn't tell who is asking ({e}), so the request is refused"))?;
-    let st = state.lock().unwrap();
-    let live = st.sessions.values().filter_map(|s| {
-        let binding = s.slot.as_ref()?;
-        (!s.ended.load(Ordering::SeqCst)).then_some(LiveSlot {
-            session: &s.id,
-            uid: binding.uid,
-            unit: &binding.unit,
-        })
-    });
-    match agent_sign::kernel_facts::judge(&facts, live) {
-        Judgement::Session(id) => Ok(st
-            .sessions
-            .get(&id)
-            .map_or(Caller::Plain, |s| Caller::Session(Arc::clone(s)))),
-        Judgement::Plain => Ok(Caller::Plain),
-        Judgement::Refused(message) => Err(message),
-    }
-}
-
-/// Refuses a registration on the launcher-only socket, saying why, in the
-/// log too.
-fn refuse_registration(stream: &mut UnixStream, message: String) {
-    eprintln!("[agent-signd] Refused a session registration: {message}");
-    let _ = send_response(stream, &Response::Error { message });
-}
-
-/// The longest registration line read on the launcher-only socket.
-const MAX_REGISTRATION_BYTES: u64 = 64 * 1024;
-
-/// Serves one connection on the launcher-only socket (system mode): one
-/// request, from the `[launcher] account`'s uid as the kernel reports it,
-/// and only `RegisterSession` (or `Ping`). A registration that passes every
-/// check is answered with the principal and held: the session lasts while
-/// the launcher keeps the connection open, and ends when it closes.
-fn serve_launcher(mut stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
-    let (kernel, policy, never) = {
-        let st = state.lock().unwrap();
-        (
-            st.kernel.clone(),
-            st.slots.clone(),
-            st.never_slot_uids.clone(),
-        )
-    };
-    let (Some(kernel), Some(policy)) = (kernel, policy) else {
-        return;
-    };
-    // One line, and at most MAX_REGISTRATION_BYTES of it: a registration is
-    // a few hundred bytes, and nothing that connects may grow this memory.
-    // It also has the whole-request deadline, so a connection that sends
-    // nothing, or drips, cannot hold its thread.
-    let Some(line) = read_request_line(&stream, MAX_REGISTRATION_BYTES, REQUEST_READ_DEADLINE)
-    else {
-        return;
-    };
-    if !line.ends_with('\n') {
-        return;
-    }
-    // Who asks, by the kernel's uid: the launcher's account and no other.
-    let facts = match kernel.peer(&stream) {
-        Ok(facts) => facts,
-        Err(e) => {
-            refuse_registration(&mut stream, format!("couldn't tell who asked ({e})"));
-            return;
-        }
-    };
-    if facts.process == Liveness::Gone {
-        refuse_registration(
-            &mut stream,
-            "the process that asked has already ended".into(),
-        );
-        return;
-    }
-    let launcher_uid = match kernel.account_uid(&policy.launcher_account) {
-        Ok(Some(uid)) => uid,
-        Ok(None) => {
-            refuse_registration(
-                &mut stream,
-                format!(
-                    "[launcher] account, {}, isn't an account on this machine",
-                    policy.launcher_account
-                ),
-            );
-            return;
-        }
-        Err(e) => {
-            refuse_registration(&mut stream, e);
-            return;
-        }
-    };
-    if facts.uid != launcher_uid {
-        refuse_registration(
-            &mut stream,
-            format!(
-                "only the launcher's account, {} (uid {launcher_uid}), registers sessions, and \
-                 uid {} asked",
-                policy.launcher_account, facts.uid
-            ),
-        );
-        return;
-    }
-    let request: Request = match serde_json::from_str(&line) {
-        Ok(request) => request,
-        Err(e) => {
-            refuse_registration(&mut stream, e.to_string());
-            return;
-        }
-    };
-    let (asked, agent) = match request {
-        Request::Ping => {
-            let _ = send_response(&mut stream, &Response::Pong);
-            return;
-        }
-        Request::RegisterSession {
-            slot,
-            uid,
-            unit,
-            agent,
-        } => (RegistrationAsked { slot, uid, unit }, agent),
-        _ => {
-            refuse_registration(
-                &mut stream,
-                "the launcher-only socket takes only RegisterSession".into(),
-            );
-            return;
-        }
-    };
-    let mut never = never;
-    never.push(launcher_uid);
-    let binding =
-        match agent_sign::kernel_facts::check_registration(&asked, &policy, &*kernel, &never) {
-            Ok(binding) => binding,
-            Err(message) => {
-                refuse_registration(&mut stream, message);
-                return;
-            }
-        };
-    let Some((slug, name)) = agent_sign::attribution::named_agent(&agent) else {
-        refuse_registration(&mut stream, "no agent name was given".into());
-        return;
-    };
-    let (slot, uid, unit) = (binding.slot, binding.uid, binding.unit.clone());
-    let session = match start_session(&state, &slug, &name, uid, Some(binding), None) {
-        Ok((session, _)) => session,
-        Err(message) => {
-            refuse_registration(&mut stream, message);
-            return;
-        }
-    };
-    eprintln!(
-        "[agent-signd] Registered session {} in slot {slot} (uid {uid}, {unit}): signs as {}, \
-         in an account of its own",
-        session.id, session.identity.principal
-    );
-    let answer = Response::SessionStarted {
-        principal: session.identity.principal.clone(),
-        session: session.id.clone(),
-    };
-    if send_response(&mut stream, &answer).is_err() {
-        end_session(&state, &session);
-        return;
-    }
-    // The registration: the session lasts while the launcher keeps this
-    // connection open. Anything it sends is ignored.
-    let mut buf = [0u8; 256];
-    loop {
-        match stream.read(&mut buf) {
-            Ok(0) => break,
-            Ok(_) => continue,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    end_session(&state, &session);
-}
-
 /// Whether a launched session is still in progress.
 fn session_live(state: &Arc<Mutex<DaemonState>>, session: &LiveSession) -> bool {
     !session.ended.load(Ordering::SeqCst)
@@ -2800,151 +2142,7 @@ fn allowed_from_session(request: &Request) -> bool {
             | Request::IssueIdentifiedToken { .. }
             | Request::IssueRunToken { .. }
             | Request::SignCommit { .. }
-            | Request::SignAct { .. }
     )
-}
-
-/// An error answer.
-fn error_response(message: impl Into<String>) -> Response {
-    Response::Error {
-        message: message.into(),
-    }
-}
-
-/// A launched session's act (or credential) signature, as the identity its
-/// launcher gave it: the request names no identity, and the service takes
-/// it from the session the request came in on.
-fn sign_act(
-    state: &Arc<Mutex<DaemonState>>,
-    caller: &Caller,
-    payload_b64: &str,
-    kind: agent_sign::protocol::ActKind,
-) -> Response {
-    use agent_sign::acts::{ACT_NAMESPACE, CREDENTIAL_NAMESPACE};
-    use agent_sign::protocol::ActKind;
-    let Caller::Session(session) = caller else {
-        return error_response(
-            "only a launched session signs as an agent: this request didn't come in on a session's channel",
-        );
-    };
-    let st = state.lock().unwrap();
-    if st.acts.is_none() {
-        return error_response("signed acts are off ([acts] enabled isn't true)");
-    }
-    let Some(identity) = session.act_identity.clone() else {
-        return error_response(
-            "this session was launched without --identity, so it can't sign acts",
-        );
-    };
-    let (namespace, bytes, issued_at) = match kind {
-        ActKind::Act => match agent_sign::acts::decode_payload(payload_b64) {
-            Ok(bytes) => (ACT_NAMESPACE, bytes, None),
-            Err(why) => return error_response(why),
-        },
-        ActKind::Credential => {
-            let now = agent_sign::agents_ca::now_secs();
-            (
-                CREDENTIAL_NAMESPACE,
-                agent_sign::acts::credential_bytes(now),
-                Some(now),
-            )
-        }
-    };
-    let now = agent_sign::agents_ca::now_secs();
-    let mut held = session.act_signer.lock().unwrap();
-    if held.as_ref().is_none_or(|s| !s.is_fresh(now)) {
-        match SessionSigner::attested(&*st.ca, &identity, now, &session.attestation) {
-            Ok(signer) => *held = Some(signer),
-            Err(e) => {
-                return error_response(format!(
-                    "couldn't make the session's certificate for {identity} ({e})"
-                ));
-            }
-        }
-    }
-    let signer = held.as_ref().expect("made above");
-    eprintln!(
-        "[agent-signd] session {} signed {} as {identity} ({} bytes)",
-        session.id,
-        if issued_at.is_some() {
-            "a credential"
-        } else {
-            "an act"
-        },
-        bytes.len()
-    );
-    Response::ActSigned {
-        signature: signer.act_signature(namespace, &bytes),
-        certificate: Some(signer.certificate_line()),
-        issued_at,
-    }
-}
-
-/// The launcher signs an act as an assigner. Only a process of the
-/// service's own account that is not in a launched session's sandbox may
-/// ask (the same test as for launching): a session asks neither here nor
-/// over its channel.
-fn sign_act_as_launcher(
-    state: &Arc<Mutex<DaemonState>>,
-    stream: &UnixStream,
-    payload_b64: &str,
-) -> Response {
-    if cfg!(not(target_os = "linux")) {
-        return error_response("signing as the launcher needs Linux PID namespaces");
-    }
-    // SAFETY: getuid takes no arguments and can't fail.
-    let own = unsafe { libc::getuid() };
-    match agent_sign::session::peer_uid(stream.as_raw_fd()) {
-        Ok(uid) if uid == own => {}
-        Ok(_) => {
-            return error_response("only the service's own account signs as the launcher");
-        }
-        Err(e) => return error_response(format!("couldn't tell who asked ({e})")),
-    }
-    match agent_sign::session::peer_in_other_pid_namespace(stream.as_raw_fd()) {
-        Ok(false) => {}
-        Ok(true) => {
-            return error_response(
-                "a launched session can't sign as the launcher: only a process outside any sandbox does",
-            );
-        }
-        Err(e) => {
-            return error_response(format!("couldn't tell where the request came from ({e})"));
-        }
-    }
-    let bytes = match agent_sign::acts::decode_payload(payload_b64) {
-        Ok(bytes) => bytes,
-        Err(why) => return error_response(why),
-    };
-    let st = state.lock().unwrap();
-    let Some(acts) = &st.acts else {
-        return error_response("signed acts are off ([acts] enabled isn't true)");
-    };
-    eprintln!(
-        "[agent-signd] signed an act as {} ({} bytes)",
-        agent_sign::acts::LAUNCHER_ASSIGNER,
-        bytes.len()
-    );
-    Response::ActSigned {
-        signature: acts.launcher.sign(&bytes),
-        certificate: None,
-        issued_at: None,
-    }
-}
-
-/// The `authority` and `assigner harness:launcher` lines for a trust file.
-fn act_trust_lines(state: &Arc<Mutex<DaemonState>>) -> Response {
-    let st = state.lock().unwrap();
-    let Some(acts) = &st.acts else {
-        return error_response("signed acts are off ([acts] enabled isn't true)");
-    };
-    Response::ActTrustLines {
-        lines: agent_sign::acts::trust_lines(
-            &st.identity.domain,
-            &st.ca.public_key_openssh(),
-            Some(&acts.launcher),
-        ),
-    }
 }
 
 /// Refuses a `LaunchSession` on `stream`, saying why, in the log too.
@@ -2962,7 +2160,6 @@ fn launch_session(
     stream: &mut UnixStream,
     state: &Arc<Mutex<DaemonState>>,
     agent: &str,
-    act_identity: Option<&str>,
     slot: &mut Option<ConnectionSlot>,
 ) {
     if cfg!(not(target_os = "linux")) {
@@ -2972,10 +2169,6 @@ fn launch_session(
              agent-sign makes no attested session here"
                 .into(),
         );
-        return;
-    }
-    if let Some(path) = agent_sign::launch::system_config() {
-        refuse_session(stream, agent_sign::launch::system_mode_refusal(&path));
         return;
     }
     // SAFETY: getuid takes no arguments and can't fail.
@@ -3022,29 +2215,7 @@ fn launch_session(
         refuse_session(stream, "no agent name was given (--agent)".into());
         return;
     };
-    // The act identity is decided here, by the launcher's request, and
-    // checked: only `agent:` names, and only when acts are on.
-    if let Some(identity) = act_identity {
-        if state.lock().unwrap().acts.is_none() {
-            refuse_session(
-                stream,
-                "--identity needs signed acts: [acts] enabled isn't true".into(),
-            );
-            return;
-        }
-        if let Err(why) = agent_sign::acts::check_agent_identity(identity) {
-            refuse_session(stream, why);
-            return;
-        }
-    }
-    let (session, client_end) = match start_session(
-        state,
-        &slug,
-        &name,
-        own,
-        None,
-        act_identity.map(str::to_string),
-    ) {
+    let (session, client_end) = match start_session(state, &slug, &name, own) {
         Ok((session, Some(client_end))) => (session, client_end),
         Ok((session, None)) => {
             end_session(state, &session);
@@ -3058,14 +2229,8 @@ fn launch_session(
     };
     eprintln!(
         "[agent-signd] Launched session {} signs as {} (uid {own}, one account: isolated from \
-         other launched sessions, not from other processes of this account){}",
-        session.id,
-        session.identity.principal,
-        session
-            .act_identity
-            .as_deref()
-            .map(|i| format!(", and signs acts as {i}"))
-            .unwrap_or_default()
+         other launched sessions, not from other processes of this account)",
+        session.id, session.identity.principal
     );
     let answer = match serde_json::to_string(&Response::SessionStarted {
         principal: session.identity.principal.clone(),
@@ -3125,22 +2290,8 @@ fn start_session(
     slug: &str,
     name: &str,
     uid: u32,
-    slot: Option<SlotBinding>,
-    act_identity: Option<String>,
 ) -> Result<(Arc<LiveSession>, Option<OwnedFd>), String> {
     let mut st = state.lock().unwrap();
-    if let Some(binding) = &slot
-        && st.sessions.values().any(|s| {
-            s.slot
-                .as_ref()
-                .is_some_and(|b| b.slot == binding.slot || b.uid == binding.uid)
-        })
-    {
-        return Err(format!(
-            "slot {} already has a live session: its registration must close first",
-            binding.slot
-        ));
-    }
     let mut drawn = None;
     for _ in 0..16 {
         let id = agent_sign::session::new_session_id();
@@ -3166,32 +2317,23 @@ fn start_session(
         .map_err(|e| {
             format!("couldn't record the session in sessions.log ({e}), so none was started")
         })?;
-    let (service_end, client_end, isolation) = match &slot {
-        Some(_) => (None, None, Isolation::SlotAccount),
-        None => {
-            let (service_end, client_end) = agent_sign::session::seqpacket_pair()
-                .map_err(|e| format!("couldn't make the session's channel ({e})"))?;
-            (Some(service_end), Some(client_end), Isolation::PidNamespace)
-        }
-    };
+    let (service_end, client_end) = agent_sign::session::seqpacket_pair()
+        .map_err(|e| format!("couldn't make the session's channel ({e})"))?;
     let session = Arc::new(LiveSession {
         attestation: Attestation::Launcher {
             session: id.clone(),
             uid,
-            isolation,
+            isolation: Isolation::PidNamespace,
         },
         id,
         identity,
-        channel: service_end,
-        slot,
+        channel: Some(service_end),
         uid,
         ended: AtomicBool::new(false),
-        act_identity,
-        act_signer: Mutex::new(None),
     });
     st.launched.insert(session.identity.principal.clone());
     st.sessions.insert(session.id.clone(), Arc::clone(&session));
-    Ok((session, client_end))
+    Ok((session, Some(client_end)))
 }
 
 /// Serves a launched session's channel: every stream a process of the
@@ -3259,8 +2401,6 @@ fn end_session(state: &Arc<Mutex<DaemonState>>, session: &LiveSession) {
     st.run_tokens
         .retain(|_, t| t.session.as_deref() != Some(session.id.as_str()));
     st.signers.forget(&session.identity.principal);
-    // An ended session signs no more acts: its key goes.
-    *session.act_signer.lock().unwrap() = None;
     // System mode: the leases the session obtained end with it (review
     // finding F4), so the next session on the same repository and branch,
     // in the same slot or another, starts with none and needs its own
