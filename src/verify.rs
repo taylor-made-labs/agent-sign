@@ -352,12 +352,6 @@ fn git_scope_trust_file(scope: &str) -> Option<String> {
 pub fn trust_file(explicit: Option<&Path>) -> Result<PathBuf, Verdict> {
     let (path, how) = if let Some(path) = explicit {
         (path.to_path_buf(), "named with --allowed-signers")
-    } else if let Some(config) = crate::launch::system_config() {
-        let beside = config.parent().map(|dir| dir.join("allowed_signers"));
-        (
-            beside.unwrap_or_else(|| PathBuf::from("/etc/agent-sign/allowed_signers")),
-            "pinned by system mode",
-        )
     } else {
         let named = git_scope_trust_file("--global").or_else(|| git_scope_trust_file("--system"));
         match named {

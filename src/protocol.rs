@@ -57,17 +57,6 @@ pub fn wide_leases_note(leases: &[LeaseInfo]) -> Option<String> {
     ))
 }
 
-/// What a launched session asks to have signed ([`Request::SignAct`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ActKind {
-    /// The exact bytes the request carries, in the act namespace.
-    Act,
-    /// A credential the service itself makes: it stamps the time and
-    /// builds the bytes, so a session can't pick what is signed in the
-    /// credential namespace. The request's payload is ignored.
-    Credential,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload")]
 pub enum Request {
@@ -151,50 +140,8 @@ pub enum Request {
     LaunchSession {
         agent: String,
     },
-    /// System mode: the launcher registers a session in `slot`, whose
-    /// account is `uid` and whose systemd unit is `unit`
-    /// (`agent-session@<slot>.service`), for `agent` (docs/system-mode.md,
-    /// section 4). Accepted only on the launcher-only socket and only from
-    /// the `[launcher] account`'s uid as the kernel reports it; answered
-    /// [`Response::SessionStarted`] with no descriptor attached. The
-    /// connection is the registration: the session ends when it closes. The
-    /// service then counts a caller as this session only by its uid, its
-    /// unit and its live process (`crate::kernel_facts`), never by anything
-    /// it says.
-    RegisterSession {
-        slot: u32,
-        uid: u32,
-        unit: String,
-        agent: String,
-    },
-    /// Like [`Request::LaunchSession`], and the session also signs acts as
-    /// `identity` (`agent:<name>`, from `agent-sign launch --identity`;
-    /// [`crate::acts`]). Refused unless `[acts] enabled`. A separate
-    /// request, so older programs and their request shapes are unchanged.
-    LaunchActSession {
-        agent: String,
-        identity: String,
-    },
-    /// A launched session's signature over `payload_b64` (an act) or over
-    /// its own fresh credential (`kind`), as the identity its launcher
-    /// gave it. Taken only on a session's channel; the identity is the
-    /// session's, never the request's.
-    SignAct {
-        payload_b64: String,
-        kind: ActKind,
-    },
-    /// The launcher signs `payload_b64` as an assigner
-    /// (`harness:launcher`). Taken only from a process of the service's own
-    /// account outside any session.
-    SignActAsLauncher {
-        payload_b64: String,
-    },
-    /// The service's `authority` and `assigner harness:launcher` trust
-    /// lines (`agent-sign act trust-lines`). Not taken from a session.
-    ActTrustLines,
     /// Who this launched session is: answered [`Response::SessionIdentity`]
-    /// only to a launched session (a stream over its channel in one-account
-    /// mode; a process of its slot account in its unit in system mode).
+    /// only to a launched session (a stream over its channel).
     SessionIdentity,
     GetStatus {
         repo: String,
@@ -269,18 +216,6 @@ pub enum Response {
     SessionIdentity {
         identity: AgentIdentity,
     },
-    /// An act or credential signature: the armored SSHSIG, the signer's
-    /// certificate line (none for an assigner), and for a credential the
-    /// time the service stamped.
-    ActSigned {
-        signature: String,
-        certificate: Option<String>,
-        issued_at: Option<u64>,
-    },
-    /// The service's trust lines for acts.
-    ActTrustLines {
-        lines: Vec<String>,
-    },
     Success,
     Error {
         message: String,
@@ -297,17 +232,11 @@ pub fn default_socket_path() -> PathBuf {
     crate::paths::state_dir().join("daemon.sock")
 }
 
-/// The socket a client (CLI, git wrapper, signing program) connects to, in
-/// this order (docs/system-mode.md, section 4): `AGENT_SIGN_SOCKET` if set;
-/// else the `[service] socket` of `/etc/agent-sign/system.toml`, if that
-/// file exists ([`crate::system_config::client_socket`]); else
-/// [`default_socket_path`], which is what a laptop uses.
-/// The service itself ignores the variable and uses `--socket`, then the
-/// same file, then the default.
+/// The socket a client (CLI, git wrapper, signing program) connects to:
+/// `AGENT_SIGN_SOCKET` if set, else [`default_socket_path`].
 pub fn client_socket_path() -> PathBuf {
     crate::paths::env_var("SOCKET")
         .map(PathBuf::from)
-        .or_else(crate::system_config::client_socket)
         .unwrap_or_else(default_socket_path)
 }
 

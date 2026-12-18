@@ -46,17 +46,8 @@ fn main() -> ExitCode {
         if first_arg == "verify" {
             return run_verify(&args[2..]);
         }
-        if first_arg == "act" {
-            return agent_sign::act_cli::run(&args[2..]);
-        }
         if first_arg == "launch" {
             return run_launch(&env::args_os().skip(2).collect::<Vec<_>>());
-        }
-        if first_arg == "session-exec" && args.len() == 2 {
-            return run_session_step(true);
-        }
-        if first_arg == "session-end" && args.len() == 2 {
-            return run_session_step(false);
         }
         if first_arg == "--version" || first_arg == "-v" || first_arg == "-V" {
             println!("agent-sign {}", env!("CARGO_PKG_VERSION"));
@@ -106,15 +97,6 @@ fn print_help() {
     );
     println!(
         "  agent-sign launch --agent <name> -- <program> [args...]  (Run an agent as a launched session: its own name, sandbox and channel; Linux)"
-    );
-    println!(
-        "  agent-sign launch --agent <name> --identity agent:<id> -- <program> [args...]  (The same, and the session can sign acts as agent:<id>; needs [acts] enabled)"
-    );
-    println!(
-        "  agent-sign act sign|verify|credential|verify-credential|trust-lines  (Signed acts: see `agent-sign act`)"
-    );
-    println!(
-        "  agent-sign launch --collect <session>    (System mode: fetch the bundles of a session whose caller had gone)"
     );
     println!(
         "  agent-sign doctor                        (Run full system diagnostics and check health)"
@@ -424,44 +406,14 @@ fn run_verify(args: &[String]) -> ExitCode {
     ExitCode::from(verdict.json_exit_code())
 }
 
-/// `agent-sign session-exec` / `session-end`: a launched session's own
-/// steps in system mode, run by systemd as a slot's account (see
-/// `agent_sign::session_runner`). They take no arguments.
-#[cfg(target_os = "linux")]
-fn run_session_step(exec: bool) -> ExitCode {
-    if exec {
-        agent_sign::session_runner::exec()
-    } else {
-        agent_sign::session_runner::end()
-    }
-}
-
-/// Sessions in slot accounts exist only on Linux.
-#[cfg(not(target_os = "linux"))]
-fn run_session_step(_exec: bool) -> ExitCode {
-    eprintln!("agent-sign: launched sessions in slot accounts exist only on Linux");
-    ExitCode::from(1)
-}
-
 /// `agent-sign launch --agent <name> -- <program> [args...]`: runs the
 /// program as a new launched session (see `agent_sign::launch`).
-/// `agent-sign launch --collect <session>` (system mode): fetches the
-/// bundles of a session whose caller had gone before it ended.
 fn run_launch(args: &[std::ffi::OsString]) -> ExitCode {
     let usage = || {
-        eprintln!(
-            "usage: agent-sign launch --agent <name> [--identity agent:<id>] -- <program> [args...]\n       agent-sign launch --collect <session>"
-        );
+        eprintln!("usage: agent-sign launch --agent <name> -- <program> [args...]");
         ExitCode::from(2)
     };
-    if args.first().is_some_and(|a| a == "--collect") {
-        let (Some(session), 2) = (args.get(1), args.len()) else {
-            return usage();
-        };
-        return collect(&session.to_string_lossy());
-    }
     let mut agent: Option<String> = None;
-    let mut identity: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         let arg = args[i].to_string_lossy();
@@ -477,15 +429,6 @@ fn run_launch(args: &[std::ffi::OsString]) -> ExitCode {
         } else if let Some(value) = arg.strip_prefix("--agent=") {
             agent = Some(value.to_string());
             i += 1;
-        } else if arg == "--identity" {
-            let Some(value) = args.get(i + 1) else {
-                return usage();
-            };
-            identity = Some(value.to_string_lossy().into_owned());
-            i += 2;
-        } else if let Some(value) = arg.strip_prefix("--identity=") {
-            identity = Some(value.to_string());
-            i += 1;
         } else {
             return usage();
         }
@@ -493,29 +436,7 @@ fn run_launch(args: &[std::ffi::OsString]) -> ExitCode {
     let (Some(agent), Some(program)) = (agent, args.get(i)) else {
         return usage();
     };
-    agent_sign::launch::run_with_identity(&agent, identity.as_deref(), program, &args[i + 1..])
-}
-
-/// `agent-sign launch --collect <session>`: only in system mode, where the
-/// launcher keeps a gone caller's bundles.
-#[cfg(target_os = "linux")]
-fn collect(session: &str) -> ExitCode {
-    match agent_sign::launch::system_config() {
-        Some(path) => agent_sign::launch_client::collect(&path, session),
-        None => {
-            eprintln!(
-                "agent-sign launch --collect: this machine isn't in system mode, so no launcher \
-                 keeps sessions' bundles"
-            );
-            ExitCode::from(1)
-        }
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn collect(_session: &str) -> ExitCode {
-    eprintln!("agent-sign launch --collect: launched sessions exist only on Linux");
-    ExitCode::from(1)
+    agent_sign::launch::run(&agent, program, &args[i + 1..])
 }
 
 fn run_leases() -> ExitCode {
@@ -887,41 +808,6 @@ fn say_live_authority_not_trusted_yet() {
     );
 }
 
-/// System mode only (`None` on a laptop): whether the certificate authority
-/// OpenBao reports is the one line of `[service] trust_file`, the same
-/// comparison the service's issuer makes before it signs anything
-/// (`agent_sign::issuer_openbao`). It reads OpenBao's public key endpoint,
-/// which needs no login, and only reads the trust file. `Ok` names the trust
-/// file; `Err` says what is wrong.
-fn system_authority_check() -> Option<Result<String, String>> {
-    let active = match agent_sign::system_config::active() {
-        Ok(Some(active)) => active,
-        Ok(None) => return None,
-        Err(e) => return Some(Err(e)),
-    };
-    let config = &active.config;
-    let openbao = match config.openbao(&active.path) {
-        Ok(openbao) => openbao,
-        Err(e) => return Some(Err(e)),
-    };
-    let settings = agent_sign::issuer_openbao::Settings {
-        address: openbao.address,
-        resolve: openbao.resolve.unwrap_or_default(),
-        ca_cert: PathBuf::from(openbao.ca_cert),
-        mount: openbao.mount,
-        role: openbao.role,
-        machine: config.machine.clone(),
-        trust_file: config.service.trust_file.clone(),
-        // Not used: the comparison needs no login.
-        credentials_dir: PathBuf::new(),
-    };
-    Some(
-        agent_sign::issuer_openbao::OpenBaoIssuer::new(&settings)
-            .and_then(|issuer| issuer.ready())
-            .map(|()| config.service.trust_file.display().to_string()),
-    )
-}
-
 fn run_doctor() -> ExitCode {
     println!("\x1b[1m══════════════════════════════════════════════════\x1b[0m");
     println!("\x1b[1m            agent-sign Diagnostic Health Check          \x1b[0m");
@@ -1230,23 +1116,11 @@ fn run_doctor() -> ExitCode {
         }
     }
 
-    // 5b. System mode: whether OpenBao's certificate authority is the one
-    // the root-owned trust file holds (docs/system-mode.md, section 5). The
-    // line `authority: OpenBao CA matches the trust file` is a contract the
-    // sitting waits for, printed only after the comparison succeeds.
-    match system_authority_check() {
-        None => {}
-        Some(Ok(trust_file)) => {
-            println!(
-                "  \x1b[32m✓\x1b[0m authority: OpenBao CA matches the trust file ({trust_file})"
-            );
-            passes += 1;
-        }
-        Some(Err(why)) => {
-            println!("  \x1b[31m✗\x1b[0m authority: {why}");
-            failures += 1;
-        }
-    }
+    // 5b. Show configured CA storage mode.
+    println!(
+        "  \x1b[36mi\x1b[0m CA storage: {}",
+        config.identity.ca_storage.as_str()
+    );
 
     // Leases from an earlier version that cover more than one repository.
     if let Ok(Response::LeaseList { leases }) = send_request(&socket_path, &Request::ListLeases)
