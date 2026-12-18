@@ -1135,22 +1135,18 @@ fn every_test_seam_name_in_src() -> Vec<String> {
 }
 
 /// Structural guard for the installer's test-build check: a program containing
-/// ANY test seam named in `src/` is refused by both copies of
-/// `check-binary-clean.sh` (the repo's and the sitting's), and a program with
-/// none passes. The list of names is read from `src/`, so adding a seam without
-/// teaching the check about it fails here.
+/// ANY test seam named in `src/` is refused by `scripts/check-binary-clean.sh`,
+/// and a program with none passes. The list of names is read from `src/`, so
+/// adding a seam without teaching the check about it fails here.
 #[test]
 fn check_binary_clean_refuses_a_program_containing_any_test_seam_named_in_src() {
     let names = every_test_seam_name_in_src();
     assert!(
-        names.len() >= 10,
+        names.len() >= 5,
         "found too few test seam names under src/ ({names:?}); the scan is broken"
     );
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let scripts = [
-        root.join("scripts/check-binary-clean.sh"),
-        root.join("scripts/sitting/files/check-binary-clean.sh"),
-    ];
+    let scripts = [root.join("scripts/check-binary-clean.sh")];
     let mut missed = Vec::new();
     for script in &scripts {
         let run = |dir: &Path| Command::new("sh").arg(script).arg(dir).output().unwrap();

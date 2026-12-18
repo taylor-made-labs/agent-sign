@@ -337,11 +337,7 @@ fn git_scope_trust_file(scope: &str) -> Option<String> {
 /// "launcher" attestation it minted, would verify as attested. The trust
 /// file is a decision for the verifier's side, so, in order:
 /// 1. `explicit`, the `--allowed-signers` a gate passes;
-/// 2. in system mode (`/etc/agent-sign/system.toml` exists), the root-owned
-///    `/etc/agent-sign/allowed_signers`, whatever any git config says (in a
-///    debug test build the file beside the stand-in `system.toml` that
-///    `AGENT_SIGN_TEST_SYSTEM_CONFIG` names, see [`crate::launch`]);
-/// 3. the file git's global configuration names, else the one its system
+/// 2. the file git's global configuration names, else the one its system
 ///    configuration names ([`git_scope_trust_file`]), global winning as in
 ///    git.
 ///
