@@ -47,13 +47,10 @@ agent your key) are worse. agent-sign also adds local guardrails for agents
 that cooperate: no agent commits on `main`, no changes to CI workflows or
 key files, a rate limit.
 
-**Status: pre-release (0.1.0).** Its author uses it daily on macOS for every
-agent commit, and Mac support stays first-class. On Linux it builds and
-passes its tests, runs as a systemd user service, and is now being put to
-real use on servers (see [Linux](#linux)). There are no downloadable
-releases yet: you build it from source. When there are, each archive carries
-signed build provenance; [docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md#checking-a-download)
-shows how to check it.
+**Status: v0.2.0.** Used daily on macOS and Linux for agent commits, with
+prebuilt release archives carrying signed GitHub build provenance
+([docs/RELEASE_CHECKLIST.md](docs/RELEASE_CHECKLIST.md#checking-a-download)
+shows how to verify a download) and source builds via Cargo.
 
 ## How it works
 

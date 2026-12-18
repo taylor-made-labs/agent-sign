@@ -172,39 +172,21 @@ D4, 31 Oct 2026 and 1 Nov 2026):
 Not built yet: `agent-git` saying when the live authority isn't trusted yet,
 and the merge gate.
 
-- **System mode** (build steps 1 to 5 of `docs/system-mode.md`): built and
-  tested here; not yet installed anywhere. It adds the `agent-sign` account,
-  the launcher `agent-launchd` in its own account, one account per session
-  (a slot), the OpenBao certificate authority, and root's trust file. The
-  sitting script installs it.
+- **Process isolation (removed in v0.2.0):** an earlier multi-account server
+  mode (`agent-launchd`, per-session slot accounts, and an OpenBao CA client)
+  was removed in v0.2.0 to keep `agent-sign` focused on cryptographic agent git
+  signing. For hostile-process isolation between agents and `agent-signd`, pair
+  `agent-sign` with an OS-enforced boundary (dedicated user account or microVM
+  sandbox such as Docker Sandboxes `sbx`).
 
 ### Status of the properties
 
 | Property | Where it is guarded | State |
 |---|---|---|
-| P1, P2, P5, P8 | `tests/test_caller_identity.rs`, `_extra.rs` | built; passing (full suite on hetzner, 1 Nov 2026: 598 passed, 0 failed) |
-| P3 (one account) | `tests/test_caller_identity.rs` | built; passing (full suite on hetzner, 1 Nov 2026: 598 passed, 0 failed) |
-| P3 (service in its own account) | system mode, sitting tests | passes only after the sitting |
-| P4 (session against session) | one account: not closed; system mode: a uid per session | passes only after the sitting |
-| P6, P7 | `tests/test_caller_identity.rs`; P7 also the sitting | P6 built; P7 on the server after the sitting |
-| Launcher, caller identification, issuer, sitting script | `test_launcher_daemon.rs`, `test_caller_registration.rs`, `test_session_end_check.rs`, `test_issuer_openbao.rs`, `test_sitting_script.rs` | built; passing (full suite on hetzner, 1 Nov 2026: 598 passed, 0 failed) |
-
-### The sitting tests that pass only after the sitting
-
-The six tests in `tests/test_caller_identity_sitting.rs` are ignored in a
-plain `cargo test`, and fail with "NEEDS THE SERVER SITTING" until the
-accounts exist. Run them as the agents account, with one launched session
-running (the sitting script leaves one):
-
-- `sitting_p3_the_agents_account_cant_read_or_change_agent_signs_state`
-- `sitting_p3_the_agents_account_cant_reach_the_service_process`
-- `sitting_p3_a_service_the_agents_account_starts_is_trusted_by_no_verifier`
-- `sitting_p1_p7_a_plain_agents_process_gets_no_attested_signature_from_the_service`
-- `sitting_p4_the_agents_account_cant_reach_a_launched_session`
-- `sitting_p1_the_agents_account_cant_launch_a_session_itself`
-
-The thread is done when these six pass on hetzner, the sitting script's own
-end checks print no FAIL, and the full `cargo test` passes.
+| P1, P2, P5, P8 | `tests/test_caller_identity.rs`, `_extra.rs` | built; passing |
+| P3 (one account) | `tests/test_caller_identity.rs` | built; passing |
+| P3/P4 (cross-process isolation) | External OS/microVM sandbox boundary | delegated to host sandbox (out of scope for single-account `agent-sign`) |
+| P6, P7 | `tests/test_caller_identity.rs`, `tests/test_launcher_policy.rs` | built; passing |
 
 ## The problem
 

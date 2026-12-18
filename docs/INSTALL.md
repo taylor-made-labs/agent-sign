@@ -189,65 +189,15 @@ your own drop-ins for the same units alone, and doesn't restart the units
 either: they keep agent-sign's `PATH` until you restart them, and it prints
 the commands.
 
-## Servers: system mode
+## Isolating agents on servers or workstations
 
-The install above puts agent-sign in one account, which is right for a laptop.
-On a shared server, where the agents' own account must not be able to change
-agent-sign, use **system mode**: agent-sign runs in accounts of its own, and
-each launched session runs in an account of its own too. Nothing changes on a
-machine with no `/etc/agent-sign/system.toml`.
-
-What system mode puts on the machine:
-
-- **The service**, `agent-signd`, as the system service `agent-signd.service`
-  in the account `agent-sign`. The agents' account can't restart or read it.
-- **The launcher**, `agent-launchd`, as `agent-launchd.service` in the account
-  `agent-launch`. It starts and ends sessions and does nothing else (it never
-  runs git).
-- **Slots**: accounts `agent-slot-1` to `agent-slot-N` (8 by default), each with
-  a folder under `/var/lib/agent-slots/N`. A session runs in one slot; when it
-  ends its folder moves to that slot's `trash/` (it is never deleted).
-- **The OpenBao issuer**: agents' certificates come from an SSH certificate
-  authority in OpenBao, which never leaves OpenBao. The service logs in with
-  a login stored encrypted for this machine in `/etc/credstore.encrypted/`.
-  Needs OpenBao 2.7.2 or later.
-- **Root's trust file**, `/etc/agent-sign/allowed_signers`, holds exactly the
-  OpenBao authority, and `/etc/gitconfig` points git at it.
-- **The settings file**, `/etc/agent-sign/system.toml`, written by the sitting.
-  Don't edit it by hand: run the sitting again.
-
-You install it with the sitting script, `scripts/sitting/agent-sign-sitting.sh`,
-as the administrator (not root, not the agents account), with sudo:
-
-```sh
-git archive --format=tar -o /tmp/source.tar <commit>
-scripts/sitting/agent-sign-sitting.sh --machine hetzner --commit <commit> --source /tmp/source.tar --dry-run
-scripts/sitting/agent-sign-sitting.sh --machine hetzner --commit <commit> --source /tmp/source.tar
-```
-
-The dry run prints what it would change and changes nothing. A real run
-is safe to repeat: each step says `kept:` when nothing is left to do. It stops at
-the first failure and says why, and it ends with PASS, FAIL or SKIP for each
-check. `--undo` puts the machine back and never deletes data. The details are in
-`scripts/sitting/README.md` and the design in [system-mode.md](system-mode.md).
-
-**Starting an agent.** In system mode an agent runs only as a launched session:
-
-```sh
-agent-sign launch --agent codex -- <program> [args...]
-```
-
-Only the administrator's account may launch (the accounts in
-`[launcher] people_accounts`), until a signing key for launch approvals is set.
-The command stays up while the session runs and shows its output. If you start
-it in a git repository, that repository goes into the session as a bundle, and
-the session's commits come back as branches named
-`session/<principal>/<branch>`. Sessions have no terminal and no login of their
-own yet. If you lose the connection, `agent-sign launch --collect <session>`
-fetches the bundles later.
-
-**Checking.** `agent-sign doctor` should print `ping: ok` and
-`authority: OpenBao CA matches the trust file`.
+agent-sign runs inside a single OS user account and signs commits for agents
+operating there. It is not a process sandbox: if you need a hard boundary
+between an untrusted agent and `agent-signd` (or your personal files and
+credentials), run the agent in an OS-enforced boundary — such as a dedicated
+unprivileged user account or a microVM sandbox like
+[Docker Sandboxes (`sbx`)](https://docs.docker.com/ai/sandboxes/) — and keep
+your personal signing keys outside that boundary.
 
 ## Headless machines (servers, containers, CI)
 
