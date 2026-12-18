@@ -1,13 +1,13 @@
 # Installing agent-sign
 
 agent-sign runs on macOS (as a launchd user agent) and on Linux (as a systemd user
-service). There are no prebuilt releases yet, so you build it from source.
+service). You can build from source or download a verified prebuilt archive from
+GitHub Releases.
 
 ## What you need
 
-- macOS, or Linux with systemd (x86_64 or ARM64, such as a Raspberry Pi 5)
-- Rust 1.88 or newer (install from https://rustup.rs). agent-sign is checked with
-  1.93 and 1.98.
+- macOS, or Linux with systemd (x86_64 or ARM64)
+- Rust (toolchain pinned in `rust-toolchain.toml`, install from https://rustup.rs) when building from source
 - git 2.34 or newer (SSH commit signing), and `ssh-keygen` (git uses it to
   verify SSH signatures). On macOS both come with the Xcode command line
   tools (`xcode-select --install`), as does `python3`.
@@ -26,10 +26,9 @@ cargo build --release --locked
 ./scripts/install.sh
 ```
 
-Build first: the installer uses `target/release/` when it's there. If you
-skip the build, the installer still works: it tries to download a release
-(there isn't one yet; it says so and moves on) and then builds with Cargo
-itself.
+Build first: the installer uses `target/release/` when it's there (or runs
+`cargo build --release --locked` automatically if needed). To install a verified
+GitHub Release archive instead, pass `--archive FILE --sha256 DIGEST`.
 
 Where things go: everything is in `~/.agent-sign` (the programs, the
 agents' certificate authority, the config, leases and the service's socket).
@@ -49,8 +48,8 @@ It checks every piece and says how to fix anything that's wrong.
 | Option | What it does |
 |---|---|
 | `--yes` | Don't stop to ask before changing things. Without a terminal (over a non-interactive `ssh`, say) the installer goes ahead anyway. |
-| `--machine <name>` | Names this machine: writes `machine = "<name>"` under `[identity]` in `~/.agent-sign/config.toml` **before** the service first starts, so no agent commit is ever signed under the plain `@agents.local` domain. A name is 1 to 63 lowercase letters and digits, in words joined by single `-` (`build-1`, `pi-4`). Anything else, or a missing or empty name, is refused with a message naming it, before anything is installed or changed. An existing `config.toml` keeps every other setting, `[identity] allowed_agents` included, and installing again with the same name leaves the file as it is. A different name replaces the old one, with a warning. Why you'd name machines, and what changes if you name one later: [Naming the machine](../README.md#naming-the-machine). |
-| `--person <name>` | A person's name, such as `--person Taylor` or `--person "Dana Example"` (repeat the option for more): adds it to `people = [...]` under `[identity]` in `~/.agent-sign/config.toml` before the service starts, and the service then never certifies an agent under that name or any word of it, whatever `allowed_agents` says. For anyone whose name agent-sign can't know otherwise; the people with accounts on the machine are refused without it. A name has 1 to 64 characters, at least one letter a-z or digit, and no quotes, backslashes or control characters; anything else is refused before anything changes. A name already listed is left as it is, so installing again changes nothing. See [Allowed agent names](../README.md#allowed-agent-names). |
+| `--machine <name>` | Names this machine: writes `machine = "<name>"` under `[identity]` in `~/.agent-sign/config.toml` **before** the service first starts, so no agent commit is ever signed under the plain `@agents.local` domain. A name is 1 to 63 lowercase letters and digits, in words joined by single `-` (`build-1`, `box-4`). Anything else, or a missing or empty name, is refused before anything is changed. |
+| `--person <name>` | A person's name, such as `--person Alice` or `--person "Dana Example"` (repeat the option for more): adds it to `people = [...]` under `[identity]` in `~/.agent-sign/config.toml` before the service starts, so no agent is ever certified under that name or any word of it, regardless of `allowed_agents`. |
 | `--launcher-unit <unit>` | Linux only (refused on macOS). For a systemd user service that starts agents (repeat the option for each one; `foo` means `foo.service`), writes a drop-in that puts `~/.agent-sign/bin` first on that unit's `PATH`. It needs no machine name. A missing or invalid unit name is refused before anything changes. The installer never restarts the unit: see [Agents started by background services](#agents-started-by-background-services). |
 
 To see it work end to end, run `./scripts/demo-sandbox.sh` from the `agent-sign`

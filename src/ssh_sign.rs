@@ -61,8 +61,19 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
+    let is_agent = wrappers_mark_present(|k| env::var(k).ok())
+        || crate::attribution::agent_run_with(|k| env::var(k).ok());
     let config = match Config::try_load(None) {
         Ok(config) => config,
+        Err(e) if !is_agent => {
+            // Never break the user's own git signing or signature verification
+            // because of a typo in `~/.agent-sign/config.toml`.
+            eprintln!(
+                "[agent-ssh-sign] Warning: ignoring invalid agent-sign config ({e}); \
+                 falling back to system ssh-keygen for your command"
+            );
+            return delegate_to_system_ssh_keygen(args, &plain_ssh_keygen());
+        }
         Err(e) => {
             eprintln!("[agent-ssh-sign] Refused invalid selected config: {e}");
             return ExitCode::from(1);

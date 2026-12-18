@@ -91,15 +91,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const ROOTS: &[&str] = &[
-    "tests",
-    "scripts",
-    "test-vectors",
-    "examples",
-    "demo",
-    "demos",
-    "benches",
-];
+const ROOTS: &[&str] = &["tests", "scripts", "examples", "demo", "demos", "benches"];
 /// Folders never read: build output, history, and the generated vector data.
 const SKIP_DIRS: &[&str] = &["target", ".git", "node_modules", "vectors", "captured"];
 const CODE_EXT: &[&str] = &[

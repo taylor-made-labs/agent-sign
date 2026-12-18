@@ -350,13 +350,6 @@ fn exec_unsigned_ok(
 /// prints, once, on stderr.
 const UNMARKED_UNSIGNED_NOTE: &str = "agent-sign: no terminal and no agent mark, so this commit was made unsigned (an editor's commit button? commit in a terminal to sign it as yourself)";
 
-/// What a commit (or a git run that makes commits) by an agent nobody
-/// launched prints, once, on stderr (D1): it is unsigned, and why.
-const NO_LAUNCHER_NOTE: &str = "agent-sign: this commit is unsigned because no launcher started this agent (run it with `agent-sign launch --agent <name> -- <program>` to sign as a session)";
-
-/// The same note for a git run that may make several commits.
-const NO_LAUNCHER_RUN_NOTE: &str = "agent-sign: commits this git command makes are unsigned because no launcher started this agent (run it with `agent-sign launch --agent <name> -- <program>` to sign as a session)";
-
 /// Runs a commit with no terminal and no agent mark (the user's editor or
 /// GUI as likely as an agent that doesn't say so) as git's own, unsigned
 /// commit, even when it asked to sign: its `-S` and `--gpg-sign[=key]` are
@@ -474,7 +467,6 @@ fn exec_for_agent(
                 Some(AgentRun {
                     token: None,
                     names: Vec::new(),
-                    unsigned: false,
                 })
             }
         }
@@ -484,9 +476,8 @@ fn exec_for_agent(
 
     let signing_key = signing_key_file(None);
     let signing_key = signing_key.display().to_string();
-    let unsigned_run = run.as_ref().is_some_and(|r| r.unsigned);
     let mut settings: Vec<(&str, &str)> = match run {
-        Some(AgentRun { unsigned: true, .. }) | None => vec![("commit.gpgsign", "false")],
+        None => vec![("commit.gpgsign", "false")],
         Some(_) => vec![
             ("commit.gpgsign", "true"),
             ("gpg.format", "ssh"),
@@ -510,10 +501,10 @@ fn exec_for_agent(
 
     let mut cmd = git_command(real_git);
     cmd.args(&agent_args)
-        .env(agent_sign::attribution::AGENT_RUN_VAR, "1");
+        .env(agent_sign::attribution::AGENT_RUN_VAR, "1")
+        // Never allow a stale token left in the caller's environment to sign.
+        .env_remove(EVENT_TOKEN_VAR);
     if let Some(run) = run {
-        // Only this run's own token signs, never one left in the environment.
-        cmd.env_remove(EVENT_TOKEN_VAR);
         if let Some(token) = &run.token {
             cmd.env(EVENT_TOKEN_VAR, token);
         }
@@ -521,11 +512,7 @@ fn exec_for_agent(
             cmd.env(key, value);
         }
     }
-    let (code, worked) = run_git_ok(cmd, real_git);
-    if unsigned_run && worked {
-        eprintln!("{NO_LAUNCHER_RUN_NOTE}");
-    }
-    code
+    run_git_ok(cmd, real_git).0
 }
 
 /// The agent behind this process (see `agent_sign::attribution::identify_agent`),
@@ -569,9 +556,6 @@ fn agent_identity_here() -> Result<Option<AgentIdentity>, String> {
 struct AgentRun {
     token: Option<String>,
     names: Vec<(String, String)>,
-    /// True for an agent nobody launched whose run the service allowed: its
-    /// commits go through unsigned (D1), under `names`, with no token.
-    unsigned: bool,
 }
 
 /// Asks the service for a run token for `identity` in the repository the
@@ -587,24 +571,15 @@ fn prepare_agent_run(real_git: &Path, global: &[String], identity: AgentIdentity
             return AgentRun {
                 token: None,
                 names: Vec::new(),
-                unsigned: false,
             };
         }
     };
-    // Nobody launched this agent (no valid channel): no token, ever (D1).
-    // The service is only asked whether the run may go ahead unsigned.
-    let plain = Channel::from_env().is_none();
     let token = match &place {
         None => Err("agent-sign couldn't identify the repository".to_string()),
         Some((_, branch)) if wrapper_protects(&config, branch) => Err(protected(branch)),
-        Some((repo, branch)) if plain => {
-            check_plain(repo, branch, &identity).map(|()| String::new())
-        }
         Some((repo, branch)) => run_token(repo, branch, &identity),
     };
-    let allowed_unsigned = plain && token.is_ok();
     let token = match token {
-        Ok(_) if plain => None,
         Ok(token) => Some(token),
         Err(why) => {
             eprintln!(
@@ -618,33 +593,7 @@ fn prepare_agent_run(real_git: &Path, global: &[String], identity: AgentIdentity
     let engine = AttributionEngine::new(config.attribution, config.agent, config.human)
         .with_identity(identity);
     let names = engine.compute_env_vars("").into_iter().collect();
-    AgentRun {
-        token,
-        names,
-        unsigned: allowed_unsigned,
-    }
-}
-
-/// Asks the service whether an agent nobody launched may make an unsigned
-/// commit in `repo` on `branch` (`Request::CheckPlainCommit`): the name
-/// rules, the protected branches and the rate limit. `Err` is the reason,
-/// in the service's words, or that it couldn't be reached (the plain path
-/// fails closed, as it always did: the rules couldn't be checked).
-fn check_plain(repo: &str, branch: &str, identity: &AgentIdentity) -> Result<(), String> {
-    let ask = Request::CheckPlainCommit {
-        repo: repo.to_string(),
-        branch: branch.to_string(),
-        identity: identity.clone(),
-    };
-    match ask_service(&ask) {
-        Ok(Response::Success) => Ok(()),
-        Ok(Response::Error { message }) => Err(message),
-        Ok(other) => Err(format!("unexpected answer to the policy check: {other:?}")),
-        Err(e) => Err(format!(
-            "the agent-sign service at {} didn't answer ({e})",
-            service_place()
-        )),
-    }
+    AgentRun { token, names }
 }
 
 /// Whether the wrapper refuses an agent's commits on `branch`: one of the
@@ -910,21 +859,6 @@ fn handle_agent_commit(
         return ExitCode::from(1);
     }
 
-    // S8 (P7, D1): an agent nobody launched has no identity the service can
-    // check, so its commit is made unsigned, after the refusals above and
-    // the service's policy answer. Only a launched session signs.
-    if Channel::from_env().is_none() {
-        return unsigned_agent_commit(
-            real_git,
-            original_args,
-            commit_index,
-            identity,
-            config,
-            &repo,
-            &branch,
-        );
-    }
-
     // 1. Ensure lease is active (request lease if needed)
     let lease_req = Request::RequestLease {
         repo: repo.clone(),
@@ -1056,65 +990,6 @@ fn handle_agent_commit(
     }
 
     exec_system_git(real_git, &git_args, &env_pairs)
-}
-
-/// Makes the commit of an agent nobody launched, UNSIGNED (D1). The service
-/// has the last word on the name rules, the protected branches and the rate
-/// limit (`Request::CheckPlainCommit`); on any refusal, or when it can't be
-/// reached, nothing is committed. The commit carries the agent's own names
-/// (the attribution mode's author and committer), no `gpgsig`, and signing
-/// can't happen by accident: the commit's own signing requests are taken out
-/// and every signing program is one that fails (`exec_unsigned`). One line
-/// on stderr, after the commit is made, says it is unsigned because no
-/// launcher started it.
-fn unsigned_agent_commit(
-    real_git: &Path,
-    original_args: &[String],
-    commit_index: Option<usize>,
-    identity: AgentIdentity,
-    config: Config,
-    repo: &str,
-    branch: &str,
-) -> ExitCode {
-    if let Err(message) = check_plain(repo, branch, &identity) {
-        eprintln!("[agent-git] {message}");
-        return ExitCode::from(1);
-    }
-    let mut agent = config.agent;
-    let explicit = agent_sign::paths::env_var("AGENT_NAME").is_some();
-    agent.name = agent_sign::attribution::effective_agent_name(
-        &agent.name,
-        explicit,
-        agent_sign::attribution::detect_agent(),
-    );
-    let attr_engine =
-        AttributionEngine::new(config.attribution, agent, config.human).with_identity(identity);
-    let attr_envs = attr_engine.compute_env_vars("commit");
-    let names: Vec<(String, String)> = attr_envs
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
-
-    let Some(at) = commit_index else {
-        return exec_unsigned_ok(real_git, original_args, &names).0;
-    };
-    let message_changed = if attr_engine.mode == AttributionMode::Trailers {
-        apply_trailers_to_args(original_args, &attr_engine, "none (unsigned)")
-    } else {
-        original_args.to_vec()
-    };
-    let mut args = agent_sign::interceptor::without_gpgsign_settings(&message_changed[..at]);
-    args.push(message_changed[at].clone());
-    args.push("--no-gpg-sign".to_string());
-    args.extend(agent_sign::interceptor::without_signing_requests(
-        &message_changed[at + 1..],
-    ));
-    let (code, made) = exec_unsigned_ok(real_git, &args, &names);
-    if made {
-        eprintln!("{NO_LAUNCHER_NOTE}");
-    }
-    code
 }
 
 /// Runs git with the commit's own global options, from the same folder, so

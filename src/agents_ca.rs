@@ -14,20 +14,16 @@
 //! ([`trust_lines_in`]), so one machine's authority never vouches for
 //! another machine's agents, even in a trust file that holds both.
 //!
-//! Keys are never stored unprotected (Taylor, 28 Oct 2026: "never create
-//! keys unprotected, they must be protected from the start"). A private key
-//! lives in OpenBao, a hardware or OS keystore, or only in a running
-//! process's memory, never in a plain file. So the authority is made in
-//! memory each time the service starts ([`AgentsCa::generate`]), lives for
-//! that service's lifetime, and its private half is never written anywhere.
+//! Private key material is never written to plain files on disk: by default
+//! the CA is generated in memory on start ([`AgentsCa::generate`]), and
+//! optionally stored in the OS keychain (`[identity] ca_storage = "keychain"`).
 //! At start the service writes only its public half, as the live key file
 //! [`CA_PUB_FILE`] ([`write_live_key`]) and in the state lock
 //! ([`crate::state_lock`]); neither is a trust entry.
 //!
-//! **Only `agent-sign trust install` writes trust** (decision D2, the suite
-//! PM, 31 Oct 2026). A start never does: a service that wrote its own
-//! authority into the trust files made any second service started in the
-//! account trusted at once (P3, docs/caller-identity.md). `trust install`
+//! **Only `agent-sign trust install` writes trust.** A start never does: a
+//! service that wrote its own authority into the trust files would make any
+//! second service started in the account trusted automatically. `trust install`
 //! appends the live authority to the append-only `keys/agents_cas.pub`
 //! ([`record_authority`]), so commits certified by an earlier run keep
 //! verifying, and rewrites the managed block of the user's allowed-signers
@@ -594,17 +590,6 @@ impl SessionSigner {
     /// The certificate's OpenSSH wire encoding.
     pub fn certificate_blob(&self) -> &[u8] {
         &self.cert_blob
-    }
-
-    /// An armored SSHSIG in `namespace` over `buffer`, carrying the plain
-    /// public key: the certificate travels beside it (see [`crate::acts`]).
-    pub fn act_signature(&self, namespace: &str, buffer: &[u8]) -> String {
-        crate::crypto::sshsig_armored_in(
-            &crate::crypto::ed25519_wire(&self.key.verifying_key()),
-            &self.key,
-            namespace.as_bytes(),
-            buffer,
-        )
     }
 
     /// The certificate as one OpenSSH line.

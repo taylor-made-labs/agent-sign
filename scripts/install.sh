@@ -333,7 +333,7 @@ step()  { echo -e "\n${CYAN}${BOLD}── $1 ──${NC}"; }
 
 echo ""
 echo -e "${BOLD}╔══════════════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}║            agent-sign Installer (pre-release)          ║${NC}"
+echo -e "${BOLD}║               agent-sign Installer (v0.2.0)               ║${NC}"
 echo -e "${BOLD}╚══════════════════════════════════════════════════╝${NC}"
 echo ""
 
@@ -679,7 +679,7 @@ fi
 if [ ! -f "$CONFIG_FILE" ]; then
     cat > "$CONFIG_FILE" <<EOF
 # agent-sign configuration
-# Documentation: https://github.com/taylor-made-labs/agent-sign (README.md, SPEC.md)
+# Documentation: https://github.com/taylor-made-labs/agent-sign (README.md)
 # agent-signd reads this file when it starts: restart the service after changing it.
 
 [security]
@@ -908,7 +908,7 @@ step "Managing daemon"
 # processes: matching command lines (as `pkill -f` does) would also stop any
 # shell or SSH session whose command happens to contain the name.
 stop_service "$SERVICE_LABEL" agent-signd
-for name in agent-signd agent-signd; do
+for name in agent-signd; do
     if pgrep -u "$(id -u)" -x "$name" &>/dev/null; then
         info "Stopping a running $name started by hand..."
         pkill -u "$(id -u)" -x "$name" 2>/dev/null || true
@@ -1165,14 +1165,20 @@ for config_path in ide_configs:
         if ".agent-sign/bin" in content:
             print(f"  \033[0;32m✓\033[0m IDE config already includes agent-sign: {config_path}")
             continue
+        if "terminal.integrated.env." in content:
+            print(f"  \033[0;33m⚠\033[0m Skipping {config_path}: terminal.integrated.env already set (add ~/.agent-sign/bin to PATH manually)")
+            continue
 
         last_brace = content.rfind("}")
         if last_brace == -1:
             continue
 
         prefix = content[:last_brace].rstrip()
-        clean_prefix = re.sub(r"//.*", "", prefix).rstrip()
-        comma = "" if clean_prefix.endswith(",") else ","
+        # Strip full-line // comments only so URLs like "https://..." are never mangled.
+        non_comment = "\n".join(
+            line for line in prefix.splitlines() if not line.lstrip().startswith("//")
+        ).rstrip()
+        comma = "" if (non_comment.endswith("{") or non_comment.endswith(",")) else ","
 
         snippet = f"""{comma}
     // Added by the agent-sign installer
@@ -1241,7 +1247,7 @@ echo ""
 if [ "$FAIL" -eq 0 ]; then
     echo -e "${GREEN}${BOLD}All $PASS checks passed!${NC}"
 else
-    echo -e "${YELLOW}${BOLD}$PASS passed, $FAIL failed${NC}"
+    echo -e "${YELLOW}${BOLD}$PASS passed, $FAIL failed — review the checks above and run 'agent-sign doctor'${NC}"
 fi
 
 # ─── Step 11: GitHub / GitLab ───────────────────────────────────────────────
@@ -1284,6 +1290,10 @@ fi
 echo -e "   To uninstall: ${CYAN}./scripts/uninstall.sh${NC}"
 echo ""
 echo -e "${BOLD}╔══════════════════════════════════════════════════╗${NC}"
-echo -e "${BOLD}║              Installation Complete ✓             ║${NC}"
+if [ "$FAIL" -eq 0 ]; then
+    echo -e "${BOLD}║              Installation Complete ✓             ║${NC}"
+else
+    echo -e "${BOLD}║      Installation Finished (checks incomplete)   ║${NC}"
+fi
 echo -e "${BOLD}╚══════════════════════════════════════════════════╝${NC}"
 echo ""

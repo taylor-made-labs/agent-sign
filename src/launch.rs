@@ -26,7 +26,7 @@
 //!   ([`is_identity_claim`]) and without any ssh-agent or gpg-agent variable
 //!   ([`is_agent_variable`]), plus `AGENT_SIGN_CHANNEL_FD`;
 //! - no way to reach an agent that belongs to a person (fix round 1, F1: a
-//!   session once signed as Taylor through his ssh-agent). Four layers, each
+//!   session accidentally signed with the human's personal ssh-agent). Four layers, each
 //!   enough against the one before it failing: no `SSH_AUTH_SOCK`; the
 //!   usual homes of agent sockets (`~/.ssh`, `~/.1password`, `~/.gnupg`)
 //!   hidden behind empty folders, as `/run/user/<uid>` is; a seccomp filter

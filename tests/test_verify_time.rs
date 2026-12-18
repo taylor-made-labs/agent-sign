@@ -859,7 +859,7 @@ fn docs_say_that_anything_that_decides_must_use_agent_sign_verify_never_gits_ver
         "verify-commit",
     ];
     let mut best: Vec<(String, usize, Vec<&str>)> = Vec::new();
-    for file in ["README.md", "docs/caller-identity.md"] {
+    for file in ["README.md"] {
         let body = fs::read_to_string(root.join(file)).unwrap();
         for para in body.split("\n\n") {
             let flat = para

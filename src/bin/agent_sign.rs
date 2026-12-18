@@ -178,7 +178,8 @@ fn run_trust(args: &[String]) -> ExitCode {
 }
 
 /// `agent-sign trust install`: the only thing that writes trust (decision
-/// D2, the suite PM, 31 Oct 2026). It records the running service's live
+/// Records the running service's live CA into `keys/agents_cas.pub` and updates
+/// the managed block of git's `allowed_signers` file.
 /// authority in the authority history (`keys/agents_cas.pub`, append-only,
 /// once per key), and rewrites agent-sign's managed block in the file git's
 /// global `gpg.ssh.allowedSignersFile` names with every recorded authority,
@@ -749,7 +750,7 @@ fn resolve_repo_arg(arg: &str) -> String {
     if !path.exists() {
         return arg.to_string();
     }
-    let top = Command::new("git")
+    let top = Command::new(agent_sign::paths::real_git())
         .arg("-C")
         .arg(path)
         .args(["rev-parse", "--show-toplevel"])
@@ -826,7 +827,7 @@ fn run_doctor() -> ExitCode {
     };
 
     // 1. Check Git configuration
-    let gpg_format = Command::new("git")
+    let gpg_format = Command::new(agent_sign::paths::real_git())
         .args(["config", "--global", "gpg.format"])
         .output();
     let format_val = gpg_format
@@ -876,7 +877,7 @@ fn run_doctor() -> ExitCode {
     // process an agent marked is refused even when it reaches git without
     // the wrapper (a hook, the real git called directly), and the person's
     // own requests go on to fallback_program. The installer sets this up.
-    let own_program = Command::new("git")
+    let own_program = Command::new(agent_sign::paths::real_git())
         .args([
             "config",
             "--global",
@@ -932,8 +933,12 @@ fn run_doctor() -> ExitCode {
         passes += 1;
     }
     if live.is_some() {
+        let storage_note = match config.identity.ca_storage {
+            agent_sign::keychain_ca::CaStorage::Memory => "in memory, regenerated on restart",
+            agent_sign::keychain_ca::CaStorage::Keychain => "persisted in the OS keychain",
+        };
         println!(
-            "  \x1b[32m✓\x1b[0m The running service's certificate authority is live (made in its memory at start)"
+            "  \x1b[32m✓\x1b[0m The running service's certificate authority is live ({storage_note})"
         );
         passes += 1;
     }
@@ -967,18 +972,15 @@ fn run_doctor() -> ExitCode {
         warnings += 1;
     }
 
-    // 3b. What an agent's signature means, said plainly so a passing health
-    // check isn't read as more (security review fix round, 31 Oct 2026;
-    // reworded at the switch, S8 / P7 / D1, 1 Nov 2026). Not a warning:
-    // nothing here can fix it in one account.
+    // 3b. Plain-English summary of what signatures prove in a single account.
     println!(
-        "  \x1b[36mi\x1b[0m Only an agent a launcher started (`agent-sign launch --agent <name> -- <program>`) or an approval named is signed. \
-         Any other agent's commit is unsigned, under its own names, because no launcher started it. \
-         In one account a launcher keeps sessions apart from each other, not from other processes of this account"
+        "  \x1b[36mi\x1b[0m Agent commits are signed with short-lived SSH certificates under `@agents.local`: \
+         launched sessions (`agent-sign launch`) carry launcher attestation; plain shell agents carry unattested \
+         `claimed` certificates. In one OS account, signatures separate agent commits from your key rather than isolating hostile processes"
     );
 
     // 4. Check Allowed Signers
-    let allowed_file_out = Command::new("git")
+    let allowed_file_out = Command::new(agent_sign::paths::real_git())
         .args(["config", "--global", "gpg.ssh.allowedSignersFile"])
         .output();
     let allowed_path_str = allowed_file_out
@@ -986,7 +988,14 @@ fn run_doctor() -> ExitCode {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
     if !allowed_path_str.is_empty() {
-        let clean_path = allowed_path_str.replace("~", &std::env::var("HOME").unwrap_or_default());
+        let home = std::env::var("HOME").unwrap_or_default();
+        let clean_path = if let Some(rest) = allowed_path_str.strip_prefix("~/") {
+            format!("{home}/{rest}")
+        } else if allowed_path_str == "~" {
+            home
+        } else {
+            allowed_path_str.clone()
+        };
         let allowed_path = PathBuf::from(&clean_path);
         if allowed_path.exists() {
             println!(
@@ -1095,7 +1104,7 @@ fn run_doctor() -> ExitCode {
     let ping_req = Request::Ping;
     match send_request(&socket_path, &ping_req) {
         Ok(Response::Pong) => {
-            // `ping: ok` is a contract: the sitting waits for these words.
+            // `ping: ok` is a stable health-check contract for scripts and doctor.
             println!(
                 "  \x1b[32m✓\x1b[0m ping: ok (the service at {} answers)",
                 socket_path.display()

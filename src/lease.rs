@@ -806,9 +806,13 @@ impl LeaseEngine {
         let expires_at_secs = match self.policy.mode {
             LeaseMode::Identity => {
                 // If a max ceiling is configured, enforce it; otherwise indefinite
-                self.policy.max_ceiling.map(|c| now + c.as_secs())
+                self.policy
+                    .max_ceiling
+                    .map(|c| now.saturating_add(c.as_secs()))
             }
-            LeaseMode::Timed | LeaseMode::Process => Some(now + self.policy.default_ttl.as_secs()),
+            LeaseMode::Timed | LeaseMode::Process => {
+                Some(now.saturating_add(self.policy.default_ttl.as_secs()))
+            }
         };
 
         let lease = Lease {
@@ -886,6 +890,14 @@ impl LeaseEngine {
     }
 
     pub fn revoke_lease_durable(&mut self, target: &str) -> Result<bool, String> {
+        self.revoke_lease_for_branch_durable(target, None)
+    }
+
+    pub fn revoke_lease_for_branch_durable(
+        &mut self,
+        target: &str,
+        branch: Option<&str>,
+    ) -> Result<bool, String> {
         let target = if target.len() > 1 {
             target.trim_end_matches('/')
         } else {
@@ -893,7 +905,11 @@ impl LeaseEngine {
         };
         let key = [target.to_string(), format!("folder:{target}")]
             .into_iter()
-            .find(|k| self.leases.contains_key(k));
+            .find(|k| {
+                self.leases.get(k).is_some_and(|lease| {
+                    branch.is_none_or(|b| lease.branch.eq_ignore_ascii_case(b))
+                })
+            });
         let removed = key.is_some_and(|k| self.leases.remove(&k).is_some());
         if removed {
             self.persist_revocation()?;

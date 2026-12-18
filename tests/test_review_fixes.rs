@@ -1082,32 +1082,52 @@ fn claimed_the_certificates_key_id_says_the_identity_was_claimed() {
     );
 }
 
-/// The other half of the claimed-key-id property, after the switch (P7/D1,
-/// 1 Nov 2026): a process in the account that nobody launched, claiming an
-/// agent by its marks, gets no certificate at all. Its commit is made under
-/// the claimed names with no signature, so nothing says a name was proven.
+/// The other half of the claimed-key-id property (updated per
+/// D-20261218-PLAIN-PATH-CLAIMED-SIGNING): a plain process in the account
+/// that nobody launched receives an unattested `claimed` certificate whose
+/// Key ID explicitly states it was claimed in a shared account and carries
+/// no launcher attestation extension.
 #[test]
-fn claimed_a_process_nobody_launched_gets_no_certificate_at_all() {
+fn claimed_a_process_nobody_launched_gets_unattested_claimed_certificate() {
     let mut w = World::new(&config_with(""));
     w.start_service();
     let repo = w.repo();
     let out = w.agent_commit(&repo, &marks_of(SESSION), "claimed.txt");
     assert!(out.status.success(), "{}\n{}", text(&out), w.service_log());
+    let commit = w.git_ok(&repo, &["cat-file", "commit", "HEAD"]);
+    let armored = gpgsig_of(&commit);
     assert!(
-        !w.has_signature(&repo, "HEAD"),
-        "a process nobody launched got a certificate"
+        !armored.is_empty(),
+        "expected a claimed signature in:\n{commit}"
+    );
+    let cert_file = w.home.join("plain-agent-cert.pub");
+    fs::write(&cert_file, format!("{}\n", certificate_line(&armored))).unwrap();
+    let listing = w
+        .cmd(&w.ssh_keygen)
+        .args(["-L", "-f"])
+        .arg(&cert_file)
+        .output()
+        .unwrap();
+    assert!(
+        listing.status.success(),
+        "ssh-keygen -L: {}",
+        text(&listing)
+    );
+    let listing = stdout(&listing);
+    assert!(
+        listing.contains("claimed by a process in a shared account"),
+        "plain-path certificate Key ID should explicitly say claimed:\n{listing}"
+    );
+    assert!(
+        !listing.contains("attestation@agent-sign"),
+        "plain-path certificate must not carry launcher attestation:\n{listing}"
     );
 }
 
-/// Claimed, not proven (`doctor`), after the switch (P7/D1, 1 Nov 2026).
-/// `agent-sign doctor` says, in plain words, what an agent's signature
-/// means now: only an agent a launcher started (or an approval named) is
-/// signed, in one account the launcher keeps sessions apart from each other
-/// and not from other processes of the account, and an agent nobody launched
-/// commits unsigned. It no longer says every name is "claimed by a process
-/// in a shared account" (a process can't claim its way to a signature).
-///
-/// DELIBERATE EVAL CHANGE (P7/D1, 1 Nov 2026): plan step S8, group B.
+/// Claimed vs. attested (`doctor`), updated per D-20261218-PLAIN-PATH-CLAIMED-SIGNING.
+/// `agent-sign doctor` says plainly that launched sessions carry launcher
+/// attestation, plain shell agents carry unattested `claimed` certificates,
+/// and one OS account does not isolate hostile processes.
 #[test]
 fn claimed_doctor_says_agents_names_are_claimed() {
     let mut w = World::new(&config_with(""));
@@ -1117,18 +1137,13 @@ fn claimed_doctor_says_agents_names_are_claimed() {
     let out = run_within(cmd, "agent-sign doctor");
     let shown = all_output(&out);
     assert!(
-        shown.contains("no launcher started it") && shown.contains("unsigned"),
-        "doctor's output should say an agent no launcher started commits unsigned:\n{}",
+        shown.contains("claimed") && shown.contains("unattested"),
+        "doctor's output should say plain shell agents carry unattested claimed certificates:\n{}",
         text(&out)
     );
     assert!(
-        shown.contains("not from other processes of this account"),
-        "doctor's output should say what the one-account launcher does not keep apart:\n{}",
-        text(&out)
-    );
-    assert!(
-        !shown.contains("claimed by a process in a shared account"),
-        "doctor still says every agent name is claimed:\n{}",
+        shown.contains("rather than isolating hostile processes"),
+        "doctor's output should state the single-account boundary honestly:\n{}",
         text(&out)
     );
 }

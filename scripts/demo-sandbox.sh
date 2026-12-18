@@ -30,15 +30,15 @@ NC='\033[0m'
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
-# The agent-sign programs: the installed ones, else target/release, else
-# target/debug. All four must sit together: the wrapper hands git the signing
-# program next to it.
-if [ -x "$HOME/.agent-sign/bin/agent-git" ]; then
-    BIN_DIR="$HOME/.agent-sign/bin"
-elif [ -x "$REPO_ROOT/target/release/agent-git" ]; then
+# The agent-sign programs: prefer a freshly built target/release or target/debug
+# in this checkout, else fall back to an existing install in ~/.agent-sign/bin.
+# All four must sit together: the wrapper hands git the signing program next to it.
+if [ -x "$REPO_ROOT/target/release/agent-git" ]; then
     BIN_DIR="$REPO_ROOT/target/release"
-else
+elif [ -x "$REPO_ROOT/target/debug/agent-git" ]; then
     BIN_DIR="$REPO_ROOT/target/debug"
+else
+    BIN_DIR="$HOME/.agent-sign/bin"
 fi
 WRAPPER="$BIN_DIR/agent-git"
 AGENT_SIGND="$BIN_DIR/agent-signd"
@@ -161,10 +161,16 @@ echo "function add(a, b) { return a + b; }" > math.js
 export AGENT_SIGN_AGENT_NAME="Sandbox Demo"
 AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "feat: add math helper"
 
-echo -e "\n${GREEN}✓ First agent commit signed!${NC}"
+SIG1=$("$REAL_GIT" log -1 --show-signature 2>&1)
+if ! printf '%s\n' "$SIG1" | grep -q 'Good "git" signature'; then
+    echo -e "${RED}✗ Expected a Good git signature on the first agent commit, got:${NC}" >&2
+    printf '%s\n' "$SIG1" >&2
+    exit 1
+fi
+echo -e "\n${GREEN}✓ First agent commit signed and verified!${NC}"
 echo -e "  Author and committer, then the signature check:"
 "$REAL_GIT" log -1 --format='  %an <%ae> | %cn <%ce>'
-"$REAL_GIT" log -1 --show-signature 2>&1 | grep -E "Good|No principal|Author|Date" || true
+printf '%s\n' "$SIG1" | grep -E 'Good "git" signature|Author:|Date:'
 
 echo -e "\n${CYAN}4. A second agent commit, under the same lease...${NC}"
 echo "module.exports = { add };" >> math.js
@@ -173,8 +179,14 @@ echo "module.exports = { add };" >> math.js
 START_MS=$(now_ms)
 AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "feat: export add function"
 END_MS=$(now_ms)
-echo -e "\n${GREEN}✓ Second commit signed in $((END_MS - START_MS))ms.${NC}"
-"$REAL_GIT" log -1 --show-signature 2>&1 | grep -E "Good|No principal" || true
+SIG2=$("$REAL_GIT" log -1 --show-signature 2>&1)
+if ! printf '%s\n' "$SIG2" | grep -q 'Good "git" signature'; then
+    echo -e "${RED}✗ Expected a Good git signature on the second agent commit, got:${NC}" >&2
+    printf '%s\n' "$SIG2" >&2
+    exit 1
+fi
+echo -e "\n${GREEN}✓ Second commit signed and verified in $((END_MS - START_MS))ms.${NC}"
+printf '%s\n' "$SIG2" | grep -E 'Good "git" signature'
 
 echo -e "\n${CYAN}5. An agent commit that touches .github/workflows (refused by a local rule)...${NC}"
 mkdir -p .github/workflows

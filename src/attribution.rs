@@ -114,7 +114,7 @@ pub fn check_machine_label(label: &str) -> Result<(), String> {
     if label.len() > MAX_MACHINE_LEN || !is_slug(label) {
         return Err(format!(
             "[identity] machine = {label:?} isn't a valid machine name: use 1 to {MAX_MACHINE_LEN} \
-             lowercase letters and digits, in words joined by single '-' (such as \"hetzner\" or \"my-box-2\"), \
+             lowercase letters and digits, in words joined by single '-' (such as \"build-box\" or \"my-box-2\"), \
              or leave machine out"
         ));
     }
@@ -777,7 +777,7 @@ pub const KNOWN_AGENTS: &[(&str, &str)] = &[
     ("CODEX_SESSION_ID", "Codex"),
 ];
 
-/// The default agent names agent-sign and agent-sign have used. A
+/// The default agent names `agent-sign` has used. A
 /// configured name other than these is the person's own choice, so a
 /// detected agent never replaces it.
 const DEFAULT_AGENT_NAMES: &[&str] = &["Agent", "Antigravity Agent"];
