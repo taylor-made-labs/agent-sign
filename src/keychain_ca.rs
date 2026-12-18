@@ -292,15 +292,21 @@ impl KeychainStore for OsKeychain {
         let out = child
             .wait_with_output()
             .map_err(|e| format!("waiting for `{bin}` failed ({e})"))?;
-        if out.status.success() {
-            return Ok(());
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "Linux keyring store via `{bin}` failed (exit {:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            ));
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "Linux keyring store via `{bin}` failed (exit {:?}): {}",
-            out.status.code(),
-            stderr.trim()
-        ))
+        match self.load_seed(service, account)? {
+            Some(readback) if *readback == *seed => Ok(()),
+            _ => Err(
+                "Linux keyring store did not persist the CA seed (read-back verification failed)"
+                    .into(),
+            ),
+        }
     }
 }
 

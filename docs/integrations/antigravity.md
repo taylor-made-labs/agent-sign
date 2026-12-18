@@ -23,9 +23,8 @@ AGENT_SIGN_AGENT_NAME=Antigravity antigravity
 named "Gemini CLI" without it. agent-sign hasn't seen Antigravity's marks yet.)
 
 Antigravity is one of the agent names allowed by default, so this needs no
-other setting. A name of your own choosing (such as "Antigravity Agent")
-would have to be listed in `[identity] allowed_agents` first: see
-[Allowed agent names](../../README.md#allowed-agent-names).
+other setting. A custom name (such as "Antigravity Agent") must be listed
+as its slug under `[identity] allowed_agents` in `~/.agent-sign/config.toml`.
 
 ## What happens
 
@@ -36,9 +35,8 @@ would have to be listed in `[identity] allowed_agents` first: see
   `approval = "device-owner"`.
 - Without a name or mark, and without a terminal, agent-sign can't tell the
   commit from your own editor's, so it leaves it to git: unsigned, under your
-  git name. Check with `git log -1 --format='%an | %G?'` after the agent's
-  first commit: an agent commit through agent-sign shows the agent's name and
-  `G` (once the trust line is in your allowed-signers file).
+  git name. Check with `agent-sign verify HEAD` (or `agent-sign verify --json HEAD`)
+  after the agent's first commit.
 - Commits on `main` or `master` are refused.
 - If `run_command` gives the command a terminal and nothing marks it,
   agent-sign can't tell it from you, and it goes to your own signer.

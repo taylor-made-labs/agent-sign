@@ -8,10 +8,10 @@ When you sign git commits with Touch ID, 1Password, or a hardware key, coding ag
 
 `agent-sign` runs a small local Rust daemon (`agent-signd`) holding an internal OpenSSH Certificate Authority and a `git` wrapper (`agent-git`) that intercepts agent commits, issues short-lived per-session SSH certificates (`<agent>.<session>@agents.local`), and enforces local guardrails — while leaving your own interactive commits untouched on your personal signer.
 
-- **Status:** `v0.2.0` (macOS & Linux, MIT OR Apache-2.0, zero external runtime dependencies beyond OpenSSH `ssh-keygen`).
-- **Your commits stay yours:** Interactive terminal commits pass straight through to your normal `git` and signing key. Agent commits are authored, committed, and signed under `@agents.local` — never with your key and never under your name.
+- **Status:** `v0.2.0` (macOS & Linux, MIT OR Apache-2.0; runtime uses OpenSSH `ssh-keygen`, plus optional `bwrap` for Linux `launch`, `secret-tool` for Linux `ca_storage = "keychain"`, and `python3` in `install.sh`).
+- **Your commits stay yours:** Interactive terminal commits pass straight through to your normal `git` and signing key. Agent commits going through `agent-git` are authored, committed, and signed under `@agents.local` — never with your personal signing key.
 - **No private keys in plain files:** By default (`ca_storage = "memory"`), the CA and every session key live strictly in `agent-signd`'s non-dumpable memory (`RLIMIT_CORE=0`, Linux `PR_SET_DUMPABLE=0`). Optional OS keychain persistence (`ca_storage = "keychain"`) keeps one CA across restarts (see [CA storage tradeoffs](#ca-storage-memory-vs-keychain)).
-- **Local guardrails:** Blocks agent commits on `main`/`master` (configurable), blocks edits to `.github/workflows/*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*` at any directory depth, and enforces per-minute rate limits.
+- **Local guardrails:** Blocks signed agent commits on `main`/`master` (configurable), blocks edits to `.github/workflows/*`, `.circleci/*`, `*.pem`, `*.key`, `id_rsa*`, `id_ed25519*` at any directory depth, and enforces per-minute rate limits.
 
 ## Try the 30-second sandbox demo
 
@@ -128,8 +128,8 @@ ca_storage = "memory"
 [security]
 approval = "none" # or "device-owner" (macOS Touch ID / password)
 block_branches = ["main", "master"]
-forbidden_paths = [".github/workflows/*", "*.pem", "*.key", "id_rsa*", "id_ed25519*"]
-max_commits_per_minute = 30
+forbidden_paths = [".github/workflows/*", ".circleci/*", "*.pem", "*.key", "id_rsa*", "id_ed25519*"]
+max_commits_per_minute = 10
 ```
 
 ## Common commands

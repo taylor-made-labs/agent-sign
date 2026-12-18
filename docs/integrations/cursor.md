@@ -22,11 +22,11 @@ Cursor doesn't mark the commands its agent runs. Add
 `"AGENT_SIGN_AGENT_NAME": "Cursor"` next to `PATH` in those two blocks, so
 agent-sign knows commits from Cursor's agent are an agent's: they're then
 signed as `Cursor <cursor.nosession@agents.local>` (or
-`@<machine>.agents.local` on a [named machine](../../README.md#naming-the-machine))
+`@<machine>.agents.local` when `[identity] machine` is set)
 and authored and committed by it. Cursor is one of the agent names allowed by
-default, so this needs no other setting. (A name of your own choosing, such
-as "Cursor Agent", would have to be listed in `[identity] allowed_agents`
-first: see [Allowed agent names](../../README.md#allowed-agent-names).)
+default, so this needs no other setting. (A custom name such as "Cursor Agent"
+must be listed as its slug under `[identity] allowed_agents` in
+`~/.agent-sign/config.toml`.)
 Without it, agent-sign can't tell them from your own and leaves them to
 git (unsigned, under your git name, when there's no terminal).
 
@@ -41,9 +41,7 @@ git (unsigned, under your git name, when there's no terminal).
   (unless `approval = "device-owner"`). If Cursor runs it in a terminal,
   agent-sign can't tell it from you, and it goes to your own signer. Check
   which by letting the agent commit once and running
-  `git log -1 --format='%an | %G?'`: an agent commit through agent-sign shows
-  the agent's name and `G` (once the agents' trust line is in your
-  allowed-signers file).
+  `agent-sign verify HEAD` (or `agent-sign verify --json HEAD`).
 - **The Source Control commit button:** it runs git without a terminal and
   without a mark. agent-sign leaves it to git: unsigned, under your git name,
   never attributed to an agent. To have the button sign with your own key,

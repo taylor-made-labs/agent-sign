@@ -301,7 +301,7 @@ fn run_trust_install() -> ExitCode {
 fn run_verify(args: &[String]) -> ExitCode {
     let usage = || {
         eprintln!(
-            "usage: agent-sign verify [--format json] [--allowed-signers <absolute file>] <rev>\n\
+            "usage: agent-sign verify [--json | --format json] [--allowed-signers <absolute file>] <rev>\n\
              (--allowed-signers takes an absolute path outside the checkout being verified)"
         );
         ExitCode::from(2)
@@ -312,6 +312,11 @@ fn run_verify(args: &[String]) -> ExitCode {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
+        if arg == "--json" {
+            json = true;
+            i += 1;
+            continue;
+        }
         let file = if arg == "--allowed-signers" {
             i += 1;
             match args.get(i) {

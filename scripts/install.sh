@@ -1276,7 +1276,7 @@ echo ""
 echo -e "${BOLD}3. Agents sign as themselves:${NC} each agent session's commits are signed,"
 echo -e "   authored and committed as that agent, never as you. These identities are"
 echo -e "   claims made by programs running as your user: attribution, not a security"
-echo -e "   boundary. See the README's \"What it protects against, and what it doesn't\"."
+echo -e "   boundary. See the README's \"Threat model\"."
 echo ""
 if [ ${#LAUNCHERS_TO_RESTART[@]} -gt 0 ]; then
     echo -e "${BOLD}4. Your launchers${NC} use agent-sign's git from their next restart. The"

@@ -56,6 +56,9 @@ fn git(repo: &Path) -> Command {
         .args(["-c", "core.fsmonitor=false"])
         .arg("-C")
         .arg(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_ALLOW_PROTOCOL", "")
         .stdin(Stdio::null())
@@ -64,8 +67,6 @@ fn git(repo: &Path) -> Command {
         "GIT_CONFIG",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",

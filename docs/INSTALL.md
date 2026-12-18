@@ -26,9 +26,9 @@ cargo build --release --locked
 ./scripts/install.sh
 ```
 
-Build first: the installer uses `target/release/` when it's there (or runs
-`cargo build --release --locked` automatically if needed). To install a verified
-GitHub Release archive instead, pass `--archive FILE --sha256 DIGEST`.
+From a source checkout, `./scripts/install.sh` builds with Cargo and installs
+into `~/.agent-sign`. To install a verified GitHub Release archive without
+Rust, pass `--archive FILE --sha256 DIGEST` (see [Installing from a release archive](#installing-from-a-release-archive)).
 
 Where things go: everything is in `~/.agent-sign` (the programs, the
 agents' certificate authority, the config, leases and the service's socket).
@@ -89,10 +89,9 @@ Consequences worth knowing:
 - Each agent signs, authors and commits as its own identity (such as
   `Claude Code <claude-code.1a2b3c4d@agents.local>`), never as you. GitHub
   doesn't check signatures made with SSH certificates, so agent commits show
-  there as Unverified. Only [allowed agent names](../README.md#allowed-agent-names)
-  get signed, and the identities are claims made by programs running in
-  the same account as agent-sign: see
-  [What a signature proves](../README.md#what-a-signature-proves).
+  there as Unverified. Only allowed agent names get signed, and in a single OS
+  account these identities are claims made by programs running as your user:
+  see [Threat model](../README.md#threat-model).
 - Editors that read your login shell's `PATH` (VS Code on macOS does) may
   run the wrapper for their own commit button. With no terminal attached and
   no agent mark, the wrapper leaves that commit to git: unsigned, under your
@@ -132,7 +131,7 @@ agent-sign's included, also start at boot.
 
 **Name the machine at install time** with `--machine <name>` if you run
 agent-sign on more than one machine, so the name is in place before the
-service's first start ([why](../README.md#naming-the-machine)).
+service's first start (principals become `<agent>.<session>@<machine>.agents.local`).
 
 ### Agents started by background services
 
@@ -230,12 +229,13 @@ phone, is planned (it belongs to the agentic-credentials work), not built.
 
 ## Checking an agent commit
 
-```sh
-git log -1 --format='%an <%ae> | %cn <%ce> | %G?'
-git verify-commit HEAD
-```
+Use `agent-sign verify` (not raw `git verify-commit` or `%G?`, which can
+misread certificate validity timestamps on OpenSSH 10.0p2 in non-UTC zones):
 
-`%G?` prints `G` for a good signature.
+```sh
+agent-sign verify HEAD
+agent-sign verify --json HEAD
+```
 
 ## Uninstall
 
@@ -253,33 +253,28 @@ It leaves git's global `gpg.ssh.allowedSignersFile` setting (unset it with
 it). If an earlier version added the shared agent key to your GitHub account,
 remove it there (Settings, SSH and GPG keys) yourself.
 
-## Not ready yet
+## Installing from a release archive
 
-- **Prebuilt releases.** `.github/workflows/release.yml` packages only three of the
-  four programs and has no Linux ARM64 build; the fix,
-  `docs/release/ci-workflows.patch`, is waiting to be applied (see
-  [RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)). Until then, build from
-  source as above.
-- **Homebrew.** `Formula/agent-sign.rb` installs from those releases, so
-  it can't be used until the first one is published, and it isn't in a tap
-  yet. After `brew install`, its caveats give the one command that finishes
-  setup (`install.sh --from-homebrew`).
+From a source checkout, `./scripts/install.sh` rebuilds that source with Cargo
+(even when old release programs exist) and stops on a missing toolchain or
+failed build; there is no automatic release download.
+
+To install a prebuilt GitHub Release archive, verify its GitHub build
+provenance first (`gh attestation verify`, see
+[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md#checking-a-download)), then pass
+the verified archive and SHA-256 digest explicitly:
+
+```sh
+./scripts/install.sh --archive agent-sign-<target>.tar.gz --sha256 <SHA256>
+```
+
+The installer verifies the digest before extraction and rejects unpacked binary
+folders. An explicitly selected Homebrew prefix (`--from-homebrew`) retains
+package-manager trust.
 
 ## Upgrading
 
-Run the installer again from the new version. The key, leases and config
-carry over, with no new approval. [MIGRATION.md](MIGRATION.md) lists what
-changed since the first agent-sign.
-
-## Source and release selection after the October 29 review
-
-From a source checkout the installer rebuilds that source with Cargo, even when
-old release programs exist. A missing toolchain or failed build stops it; there
-is no automatic release download. To install a reviewed archive, run a separately
-reviewed installer with `--archive FILE --sha256 DIGEST`. Obtain DIGEST through
-your independent review/trusted channel before running it: this option checks
-bytes, not the trustworthiness of whoever supplied the digest. It checks the
-archive before extraction. An already unpacked binary folder is not accepted as
-source. An explicitly selected Homebrew prefix retains package-manager trust.
-See the [repair record](security-review-2026-10-29.md) for the isolated Linux
-validation, exact source hashes and remaining host assumptions.
+Run the installer again from the new version. Leases and config carry over;
+run `agent-sign trust install` if using the default in-memory CA so git trusts
+the restarted daemon's authority. [MIGRATION.md](MIGRATION.md) lists earlier
+layout changes.

@@ -161,7 +161,7 @@ echo "function add(a, b) { return a + b; }" > math.js
 export AGENT_SIGN_AGENT_NAME="Sandbox Demo"
 AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "feat: add math helper"
 
-SIG1=$("$REAL_GIT" log -1 --show-signature 2>&1)
+SIG1=$(TZ=UTC "$REAL_GIT" log -1 --show-signature 2>&1)
 if ! printf '%s\n' "$SIG1" | grep -q 'Good "git" signature'; then
     echo -e "${RED}✗ Expected a Good git signature on the first agent commit, got:${NC}" >&2
     printf '%s\n' "$SIG1" >&2
@@ -179,7 +179,7 @@ echo "module.exports = { add };" >> math.js
 START_MS=$(now_ms)
 AGENT_SIGN_FORCE=1 "$WRAPPER" commit -m "feat: export add function"
 END_MS=$(now_ms)
-SIG2=$("$REAL_GIT" log -1 --show-signature 2>&1)
+SIG2=$(TZ=UTC "$REAL_GIT" log -1 --show-signature 2>&1)
 if ! printf '%s\n' "$SIG2" | grep -q 'Good "git" signature'; then
     echo -e "${RED}✗ Expected a Good git signature on the second agent commit, got:${NC}" >&2
     printf '%s\n' "$SIG2" >&2
@@ -200,8 +200,9 @@ set -e
 if echo "$GUARD_OUTPUT" | grep -q "Security Policy Violation"; then
     echo -e "${GREEN}✓ Refused: agent commits may not change CI workflows (forbidden_paths).${NC}"
 else
-    echo -e "${YELLOW}⚠ Guardrail check skipped or not triggered:${NC}"
-    echo "$GUARD_OUTPUT"
+    echo -e "${RED}✗ Expected forbidden_paths guardrail refusal, got:${NC}" >&2
+    echo "$GUARD_OUTPUT" >&2
+    exit 1
 fi
 
 echo -e "\n${BOLD}Demo complete.${NC}"

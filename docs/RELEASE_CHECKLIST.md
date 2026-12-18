@@ -13,7 +13,7 @@ hold, and the README says so), **Person** (only the maintainer can do it), or
 
 Each agent now signs, authors and commits as its own identity, under a
 certificate from the agents' authority, and the identity review fixed nine
-findings in that change (see [ADVERSARIAL_REVIEW.md](ADVERSARIAL_REVIEW.md)).
+findings in that change (`tests/test_identity_review_fixes.rs`).
 These parts of the checks below no longer describe the aim, and are marked
 **Superseded** where they appear:
 
@@ -85,7 +85,7 @@ probe was calibrated first: plain `git` from an agent's shell is CAUGHT,
 | Claude Code (or any agent) run as a background job: launchd, cron, a scheduled task, with the system's default PATH | **MISSED**: would have signed with the person's key |
 | Merge, cherry-pick, rebase, revert, pull | **MISSED**: would have signed with the person's key (stated limit) |
 | A commit inside one of the person's git shell aliases | **MISSED**: would have signed with the person's key (stated limit) |
-| hetzner and the Pi | **MISSED**: agent-sign isn't installed there |
+| Remote Linux servers without agent-sign | **MISSED**: agent-sign isn't installed there |
 | Gemini CLI | not run: its sign-in failed (account tier error) |
 | Codex | not run: account at its usage limit until 21 Oct |
 | OpenCode | not run: its config file is invalid |
@@ -115,7 +115,7 @@ none, and all 10 passed.
 
 | # | What | Why only them |
 |---|---|---|
-| P1 | ~~Apply `docs/release/ci-workflows.patch` and push.~~ Done 8 Oct. | Agents can't change `.github/workflows/`. |
+| P1 | ~~Apply CI workflows and push.~~ Done 8 Oct. | Agents can't change `.github/workflows/`. |
 | P2 | Turn on private vulnerability reporting (Settings, Code security), which `SECURITY.md` points to. | A repository setting. |
 | P3 | ~~Click the real approval dialog once on macOS (F9), and run the installer on the Mac (R5).~~ Done 9 Oct: installed over the live service (key kept, doctor clean), dialog answered. | It replaces the live service on the maintainer's machine. |
 | P4 | Merge `release/v0.1` into `main`, and tag `v0.1.0`. | Agents don't commit to `main`. |
@@ -130,7 +130,6 @@ automatic rollback, an install with no terminal steps, and a first-run page.
 ```sh
 cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings && cargo test --locked
 python3 scripts/release/scan-history-secrets.py . --all
-git apply --check docs/release/ci-workflows.patch
 python3 scripts/check-release-graph.py . && python3 -m unittest scripts/test_check_release_graph.py
 ```
 

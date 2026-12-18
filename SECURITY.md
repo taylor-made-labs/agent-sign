@@ -24,7 +24,7 @@ way to violate an enforced guarantee is one. For example:
 - a commit signed with the agents' CA when no valid lease covered it
 - a lease that covers more than approved, or lasts longer than its ceiling
 - your own personal signing key used for an identified agent's commit
-- an agent commit on a protected branch or forbidden path passing through the wrapper
+- a signed agent commit on a protected branch or forbidden path passing through the wrapper
 - a refusal that leaves a commit signed with another key
 - `agent-sign verify` accepting a forged, expired, untrusted, or unverified commit
 
