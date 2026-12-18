@@ -1,8 +1,6 @@
-# The Rust toolchain every build uses, pinned to an exact version so a new
-# stable release can never change what a release is built with. 1.98.1 is what
-# the Hetzner server and the Raspberry Pi both run. To move it, change this
-# file and the toolchain: lines in .github/workflows (scripts/check-release-graph.py
-# fails when they disagree), and say so in the commit.
+# Pinned Rust toolchain version so builds are reproducible across platforms.
+# Keep this in sync with the toolchain lines in .github/workflows/ci.yml and
+# .github/workflows/release.yml (scripts/check-release-graph.py checks both).
 [toolchain]
 channel = "1.98.1"
 components = ["rustfmt", "clippy"]

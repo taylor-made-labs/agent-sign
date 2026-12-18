@@ -1,14 +1,8 @@
-//! Commit approvals: the suite's model layer's way to have a commit signed.
+//! Commit approvals: optional externally-signed commit authorization.
 //!
-//! Why (docs/caller-identity.md, path 1): the service can't learn who is
-//! calling from a field in the request, since any process in the account
-//! can write any field. A commit approval is something the caller can't
-//! forge: the commitments check approves one commit for one agent and signs
-//! the approval with the commitments approval key, whose public half is
-//! `[approvals] commitments_key` in agent-sign's own config
-//! ([`crate::config::ApprovalsConfig`]). Whoever presents the approval
-//! doesn't matter; the approval is what is trusted, so it must bind
-//! everything a replay could change (P5).
+//! When `[approvals] commitments_key` is configured, an external gate can sign
+//! a one-shot commit approval over the exact unsigned commit bytes so
+//! `agent-signd` signs the commit with an approval-attested certificate.
 //!
 //! An approval is the JSON text of [`CommitApproval`], signed as an SSHSIG
 //! (sha512) in the namespace [`APPROVAL_NAMESPACE`] by a plain `ssh-ed25519`
@@ -25,17 +19,13 @@
 //! - it names the request's working copy (canonical path) and branch;
 //! - its `commit_sha256` is the SHA-256 of exactly the bytes the service is
 //!   asked to sign: the unsigned commit object, message, names and dates
-//!   included (decision D3, the suite PM, 31 Oct 2026: binding only the
-//!   tree, parents and emails let whoever presented a captured approval
-//!   first sign the approved tree with their own message and dates, under
-//!   the approval's attestation). The runner builds the commit object first,
+//!   included (binding the full unsigned commit bytes prevents swapping the
+//!   message or dates after approval). The runner builds the commit object first,
 //!   with fixed author and committer dates, hashes it, asks for the
 //!   approval, and presents both;
 //! - the commit's headers are exactly its `tree`, its `parent`s in order,
 //!   one `author` and one `committer`, both with the principal as their
-//!   email ([`check_buffer`]: the critique of the build plan, 31 Oct 2026,
-//!   found that binding only the committer let whoever presented a captured
-//!   approval first sign a commit authored by "Taylor"). The hash already
+//!   email ([`check_buffer`]). The hash already
 //!   binds these; the check stays so that an approval the commitments check
 //!   made for a malformed commit still signs nothing outside these rules;
 //! - it hasn't expired, and its nonce was never used.

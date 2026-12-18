@@ -274,8 +274,11 @@ pub fn check() -> Reading {
         Ok(files) => files,
         Err(e) => return Reading::Unknown(e),
     };
+    let bin = crate::ssh_sign::system_ssh_keygen()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "ssh-keygen".to_string());
     read_with(
-        |stamp| ssh_keygen_finds("ssh-keygen", &allowed, &sig_file, stamp),
+        |stamp| ssh_keygen_finds(&bin, &allowed, &sig_file, stamp),
         now,
     )
 }

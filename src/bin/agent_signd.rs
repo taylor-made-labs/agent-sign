@@ -175,7 +175,7 @@ use agent_sign::protocol::{
 #[derive(Parser)]
 #[command(
     name = "agent-signd",
-    version = "0.1.0",
+    version = env!("CARGO_PKG_VERSION"),
     about = "agent-sign service: holds the agents' certificate authority, their session keys, and leases"
 )]
 struct Cli {
@@ -749,9 +749,14 @@ fn run_daemon(
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
+    let parent_is_shared_tmp = socket_path
+        .parent()
+        .is_some_and(|p| matches!(p.to_str(), Some("/tmp" | "/var/tmp" | "/private/tmp" | "/")));
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent)?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        if !parent_is_shared_tmp {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
     }
 
     if allow_main {
@@ -760,7 +765,11 @@ fn run_daemon(
 
     let effective_auto_approve = auto_approve || config.security.auto_approve;
 
-    let storage_path = socket_path.parent().map(|p| p.join("leases.json"));
+    let storage_path = if parent_is_shared_tmp {
+        Some(agent_sign::paths::state_dir().join("leases.json"))
+    } else {
+        socket_path.parent().map(|p| p.join("leases.json"))
+    };
     let policy = LeasePolicy {
         mode: config.security.lease_mode,
         scope: config.security.lease_scope,
@@ -1437,17 +1446,19 @@ fn handle_client(
                 Response::Success
             }
         }
-        Request::RevokeLease {
-            repo,
-            branch: _,
-            all,
-        } => {
+        Request::RevokeLease { repo, branch, all } => {
             let mut st = state.lock().unwrap();
             let result = if all {
                 st.lease_engine.revoke_all_durable().map(|_| true)
             } else {
-                match st.lease_engine.revoke_lease_durable(&repo) {
-                    Ok(false) => st.lease_engine.revoke_lease_durable(&canonical_repo(&repo)),
+                match st
+                    .lease_engine
+                    .revoke_lease_for_branch_durable(&repo, branch.as_deref())
+                {
+                    Ok(false) => st.lease_engine.revoke_lease_for_branch_durable(
+                        &canonical_repo(&repo),
+                        branch.as_deref(),
+                    ),
                     result => result,
                 }
             };
@@ -1959,20 +1970,9 @@ fn issue_token(
     if let Some(message) = name_held_elsewhere(&st, &identity, caller) {
         return Response::Error { message };
     }
-    // S8 (P7, D1): the plain path, where the caller names itself, gets no
-    // identity token. The name rules above ran first, so a refusal that
-    // names allowed_agents or a person keeps its wording; only then is the
-    // caller refused for not being a launched session.
-    if matches!(caller, Caller::Plain) {
-        return Response::Error {
-            message: format!(
-                "no token for {}: agent-sign signs an agent's commit only for a session a \
-                 launcher started (`agent-sign launch --agent <name> -- <program>`), and this \
-                 caller isn't one. Its commit goes through unsigned instead",
-                identity.principal
-            ),
-        };
-    }
+    // Launched sessions get a launcher-attested certificate; plain callers in
+    // the same account get an unattested `claimed` certificate (clearly marked
+    // in the certificate key ID and in `agent-sign verify`).
     let (session, attestation) = match caller {
         Caller::Session(s) => (Some(s.id.clone()), Some(s.attestation.clone())),
         Caller::Plain => (None, None),
@@ -2254,9 +2254,16 @@ fn launch_session(
     }
     drop(client_end);
     {
-        let state = Arc::clone(state);
-        let session = Arc::clone(&session);
-        std::thread::spawn(move || serve_channel(state, session));
+        let state_for_thread = Arc::clone(state);
+        let session_for_thread = Arc::clone(&session);
+        if let Err(e) = std::thread::Builder::new()
+            .name("agent-sign-session".into())
+            .spawn(move || serve_channel(state_for_thread, session_for_thread))
+        {
+            eprintln!("[agent-signd] could not start session channel thread: {e}");
+            end_session(state, &session);
+            return;
+        }
     }
     // The registration: the session lasts while the launcher keeps this
     // connection open. Anything it sends is ignored. It holds a thread and a

@@ -21,7 +21,8 @@ fn command(repo: &Path) -> Command {
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_NO_LAZY_FETCH", "1");
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "");
     for name in [
         "GIT_DIR",
         "GIT_WORK_TREE",
@@ -222,26 +223,113 @@ pub fn validate_candidate(repo: &Path, config: &Config, buffer: &[u8]) -> Result
 pub fn matches_glob(path: &str, pattern: &str) -> bool {
     let path = path.trim_start_matches("./");
     let pattern = pattern.trim_start_matches("./");
-    if pattern == "*" {
+    if pattern == "*" || pattern == "**" {
         return true;
     }
-    if let Some(prefix) = pattern.strip_suffix("/*") {
+    if let Some(prefix) = pattern.strip_suffix("/*")
+        && !prefix.contains('*')
+        && !prefix.contains('?')
+    {
         return path == prefix || path.starts_with(&format!("{prefix}/"));
     }
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        return path.ends_with(&format!(".{suffix}"));
+    if wildcard_match(pattern, path) {
+        return true;
     }
-    if let Some(prefix) = pattern.strip_suffix('*') {
-        return path.starts_with(prefix);
+    // A bare filename pattern (containing no '/') also matches nested files by
+    // basename so rules like "*.pem" or prefix patterns catch files in subdirs.
+    if !pattern.contains('/')
+        && let Some(basename) = path.rsplit('/').next()
+        && wildcard_match(pattern, basename)
+    {
+        return true;
     }
-    path == pattern
+    false
+}
+
+/// Iterative glob matcher supporting `*` (any sequence of chars) and `?` (one char).
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 pub fn is_conventional_commit(message: &str) -> bool {
     let first = message.lines().next().unwrap_or("").trim();
-    [
+    const KINDS: [&str; 10] = [
         "feat", "fix", "docs", "style", "refactor", "perf", "test", "build", "ci", "chore",
-    ]
-    .iter()
-    .any(|kind| first.starts_with(&format!("{kind}:")) || first.starts_with(&format!("{kind}(")))
+    ];
+    let Some(rest) = KINDS.iter().find_map(|k| first.strip_prefix(k)) else {
+        return false;
+    };
+    let rest = if let Some(after_open) = rest.strip_prefix('(') {
+        let Some((scope, after_close)) = after_open.split_once(')') else {
+            return false;
+        };
+        if scope.trim().is_empty() || scope.contains('(') {
+            return false;
+        }
+        after_close
+    } else {
+        rest
+    };
+    let rest = rest.strip_prefix('!').unwrap_or(rest);
+    let Some(desc) = rest.strip_prefix(": ") else {
+        return false;
+    };
+    !desc.trim().is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glob_catches_nested_files_and_workflows() {
+        assert!(matches_glob("secret_a", "secret_*"));
+        assert!(matches_glob("nested/dir/secret_a", "secret_*"));
+        assert!(matches_glob("certs/nested/server.pem", "*.pem"));
+        assert!(matches_glob(
+            ".github/workflows/ci.yml",
+            ".github/workflows/*"
+        ));
+        assert!(matches_glob(
+            ".github/workflows/sub/a.yml",
+            ".github/workflows/*"
+        ));
+        assert!(matches_glob("src/a.pem", "src/*.pem"));
+        assert!(!matches_glob("src/main.rs", "secret_*"));
+        assert!(!matches_glob("src/main.rs", ".github/workflows/*"));
+    }
+
+    #[test]
+    fn conventional_commit_supports_breaking_bang_and_rejects_malformed() {
+        assert!(is_conventional_commit("feat: add keychain"));
+        assert!(is_conventional_commit("feat!: breaking change"));
+        assert!(is_conventional_commit("fix(auth)!: tighten token check"));
+        assert!(!is_conventional_commit("feat:nospace"));
+        assert!(!is_conventional_commit("feat(): empty scope"));
+        assert!(!is_conventional_commit("feat(unclosed: bad"));
+        assert!(!is_conventional_commit("random message"));
+    }
 }

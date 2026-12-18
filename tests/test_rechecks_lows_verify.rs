@@ -783,19 +783,7 @@ fn r3_the_readmes_merge_gate_section_names_author_matches_signer() {
     );
 }
 
-/// R3, docs. docs/caller-identity.md says the same.
-///
-/// Red today.
-#[test]
-fn r3_caller_identity_doc_names_author_matches_signer() {
-    let doc =
-        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/caller-identity.md"))
-            .unwrap();
-    assert!(
-        doc.contains("author_matches_signer"),
-        "R3: docs/caller-identity.md does not mention author_matches_signer"
-    );
-}
+// (docs/caller-identity.md was folded into README.md; README's merge-gate check above guards author_matches_signer.)
 
 // ---------------------------------------------------------------------------
 // Sitting review 3, Q3: more hiding format characters.

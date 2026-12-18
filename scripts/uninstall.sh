@@ -85,7 +85,7 @@ fi
 # process name exactly, and only your own processes: matching command lines
 # (as `pkill -f` does) would also stop any shell or SSH session whose command
 # happens to contain the name.
-for name in agent-signd agent-signd; do
+for name in agent-signd; do
     if pgrep -u "$(id -u)" -x "$name" &>/dev/null; then
         pkill -u "$(id -u)" -x "$name" 2>/dev/null && ok "Stopped a running $name" || true
         sleep 1

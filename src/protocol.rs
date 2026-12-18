@@ -1,5 +1,4 @@
-//! The newline-delimited JSON protocol between agent-sign's programs and its service,
-//! unchanged from agent-sign so old and new programs can talk to each other.
+//! The newline-delimited JSON protocol between `agent-sign` CLI/wrappers and `agent-signd`.
 
 use crate::attribution::AgentIdentity;
 use serde::{Deserialize, Serialize};

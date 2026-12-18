@@ -12,6 +12,16 @@
 //! `Zeroizing`, and failures fail closed (never falling back to an unprotected
 //! file or silently rotating to an ephemeral CA when keychain storage was
 //! requested).
+//!
+//! **Threat-model tradeoff:** `ca_storage = "memory"` (default) keeps the CA
+//! private seed exclusively in `agent-signd`'s non-dumpable memory
+//! (`PR_SET_DUMPABLE=0`), so no other same-account process can read it.
+//! `ca_storage = "keychain"` persists the CA seed in the user's OS keychain so
+//! one CA survives daemon restarts, which trades away that same-account memory
+//! boundary: on Linux (Secret Service) and macOS (default login keychain ACL),
+//! other processes in the same OS account may be able to read the keychain item.
+//! Use `"memory"` (or isolate agents in a separate OS user / microVM) when you
+//! want same-account processes prevented from reading the CA seed.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -158,23 +168,53 @@ impl KeychainStore for OsKeychain {
                 "add-generic-password -U -s \"{service}\" -a \"{account}\" -w \"{}\"\n",
                 encoded.as_str()
             ));
-            stdin
-                .write_all(cmd.as_bytes())
-                .map_err(|e| format!("failed sending seed to /usr/bin/security ({e})"))?;
+            let write_res = stdin.write_all(cmd.as_bytes());
+            drop(stdin);
+            if let Err(e) = write_res {
+                let _ = child.wait();
+                return Err(format!("failed sending seed to /usr/bin/security ({e})"));
+            }
         }
         let out = child
             .wait_with_output()
             .map_err(|e| format!("waiting for /usr/bin/security failed ({e})"))?;
-        if out.status.success() {
-            return Ok(());
-        }
         let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "macOS Keychain store failed (exit {:?}): {}",
-            out.status.code(),
-            stderr.trim()
-        ))
+        if !out.status.success() || !stderr.trim().is_empty() {
+            return Err(format!(
+                "macOS Keychain store failed (exit {:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            ));
+        }
+        // `security -i` can exit 0 even when an interactive command fails;
+        // verify by reading the entry back and matching the exact seed bytes.
+        match self.load_seed(service, account)? {
+            Some(readback) if *readback == *seed => Ok(()),
+            _ => Err(
+                "macOS Keychain store did not persist the CA seed (read-back verification failed)"
+                    .into(),
+            ),
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn system_secret_tool() -> Result<&'static str, String> {
+    for path in [
+        "/usr/bin/secret-tool",
+        "/bin/secret-tool",
+        "/usr/local/bin/secret-tool",
+    ] {
+        if std::path::Path::new(path).is_file() {
+            return Ok(path);
+        }
+    }
+    Err(
+        "could not find `secret-tool` in /usr/bin, /bin, or /usr/local/bin; install \
+         libsecret-tools with an unlocked Secret Service (GNOME Keyring / KWallet), or set \
+         `ca_storage = \"memory\"` in [identity]"
+            .into(),
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -184,13 +224,14 @@ impl KeychainStore for OsKeychain {
         service: &str,
         account: &str,
     ) -> Result<Option<Zeroizing<[u8; 32]>>, String> {
-        let out = Command::new("secret-tool")
+        let bin = system_secret_tool()?;
+        let out = Command::new(bin)
             .args(["lookup", "service", service, "account", account])
             .stdin(Stdio::null())
             .output()
             .map_err(|e| {
                 format!(
-                    "could not run `secret-tool` for Linux keyring ({e}); install libsecret-tools \
+                    "could not run `{bin}` for Linux keyring ({e}); install libsecret-tools \
                      with an unlocked Secret Service (GNOME Keyring / KWallet), or set \
                      `ca_storage = \"memory\"` in [identity]"
                 )
@@ -211,7 +252,7 @@ impl KeychainStore for OsKeychain {
             return Ok(None);
         }
         Err(format!(
-            "Linux keyring lookup via `secret-tool` failed (exit {:?}): {}. Ensure your keyring \
+            "Linux keyring lookup via `{bin}` failed (exit {:?}): {}. Ensure your keyring \
              is unlocked or set `ca_storage = \"memory\"` in [identity]",
             out.status.code(),
             stderr.trim()
@@ -219,8 +260,9 @@ impl KeychainStore for OsKeychain {
     }
 
     fn store_seed(&self, service: &str, account: &str, seed: &[u8; 32]) -> Result<(), String> {
+        let bin = system_secret_tool()?;
         let encoded = Zeroizing::new(STANDARD.encode(seed));
-        let mut child = Command::new("secret-tool")
+        let mut child = Command::new(bin)
             .args([
                 "store",
                 "--label=agent-sign CA seed",
@@ -235,27 +277,36 @@ impl KeychainStore for OsKeychain {
             .spawn()
             .map_err(|e| {
                 format!(
-                    "could not run `secret-tool` to store seed ({e}); install libsecret-tools or \
+                    "could not run `{bin}` to store seed ({e}); install libsecret-tools or \
                      set `ca_storage = \"memory\"` in [identity]"
                 )
             })?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(encoded.as_bytes())
-                .map_err(|e| format!("failed piping seed to `secret-tool` ({e})"))?;
+            let write_res = stdin.write_all(encoded.as_bytes());
+            drop(stdin);
+            if let Err(e) = write_res {
+                let _ = child.wait();
+                return Err(format!("failed piping seed to `{bin}` ({e})"));
+            }
         }
         let out = child
             .wait_with_output()
-            .map_err(|e| format!("waiting for `secret-tool` failed ({e})"))?;
-        if out.status.success() {
-            return Ok(());
+            .map_err(|e| format!("waiting for `{bin}` failed ({e})"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "Linux keyring store via `{bin}` failed (exit {:?}): {}",
+                out.status.code(),
+                stderr.trim()
+            ));
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(format!(
-            "Linux keyring store via `secret-tool` failed (exit {:?}): {}",
-            out.status.code(),
-            stderr.trim()
-        ))
+        match self.load_seed(service, account)? {
+            Some(readback) if *readback == *seed => Ok(()),
+            _ => Err(
+                "Linux keyring store did not persist the CA seed (read-back verification failed)"
+                    .into(),
+            ),
+        }
     }
 }
 

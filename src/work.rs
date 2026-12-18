@@ -24,7 +24,7 @@
 //! can't be read costs a second run, to tell "deleted" from "unreadable".
 //! Every run goes through [`crate::paths::real_git`], never `git` by name:
 //! on a machine with agent-sign installed, `git` on `PATH` can be the
-//! wrapper, and on a Mac it is the slow `xcrun` shim (backlog d37fd952).
+//! wrapper, and on macOS it is the slower `xcrun` shim.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -48,14 +48,31 @@ const MERGE_TARGETS: [&str; 4] = [
     "refs/remotes/origin/master",
 ];
 
-/// The real git (see [`crate::paths::real_git`]) in `repo`, reading nothing
-/// from stdin and printing nothing to the service's log.
+/// The real git (see [`crate::paths::real_git`]) in `repo`, hardened against
+/// repository-controlled hooks, fsmonitor, lazy fetches, and replace refs.
 fn git(repo: &Path) -> Command {
     let mut cmd = Command::new(crate::paths::real_git());
-    cmd.arg("-C")
+    cmd.arg("--no-replace-objects")
+        .args(["-c", "core.fsmonitor=false"])
+        .arg("-C")
         .arg(repo)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", "")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
+    for var in [
+        "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+    ] {
+        cmd.env_remove(var);
+    }
     cmd
 }
 

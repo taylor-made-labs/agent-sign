@@ -21,8 +21,8 @@
 //!   would cover no one; system accounts (`_www`, `daemon`, `nobody`) have
 //!   uids below 500 or `false` as their shell.
 //!
-//! The account agent-sign itself runs as is left out: that is the account the
-//! agents share, and on Taylor's servers it is called `agents`.
+//! The account agent-sign itself runs as is left out (for example, a dedicated
+//! `agents` service account).
 //!
 //! **What it reads.** `getpwent`, the system's own account database: on Linux
 //! /etc/passwd plus whatever the name service lists (an LDAP or SSSD

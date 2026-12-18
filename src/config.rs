@@ -45,14 +45,10 @@ pub struct Config {
     pub approvals: ApprovalsConfig,
 }
 
-/// `[approvals]`: the suite's model layer's way to have a commit signed
-/// (docs/caller-identity.md, path 1). The commitments check approves a
-/// commit and signs the approval with the commitments approval key; the
-/// service signs the commit as the agent the approval names only when that
-/// key signed it (see [`crate::commit_approval`]). Read only from the user's
-/// own `~/.agent-sign/config.toml` (or the service's `--config` file), never
-/// from a repository's `.agent-sign.toml`: whoever sets this key decides
-/// which commits get agents' signatures.
+/// `[approvals]`: optional signed commit-approval key for external gates.
+/// When configured, an external gate can sign a commit approval with its
+/// Ed25519 key (`SignApproved`); read only from the user's own config, never
+/// from a repository's `.agent-sign.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ApprovalsConfig {
     /// The commitments approval key's public key, one OpenSSH line
@@ -77,7 +73,9 @@ impl ApprovalsConfig {
             .map_err(|e| format!("[approvals] commitments_key: {e}"))?;
         if identity.machine.is_none() {
             return Err(
-                "[approvals] commitments_key is set, but [identity] machine isn't: every commit                  approval names the machine it is for, so this machine must have a name to check                  it against"
+                "[approvals] commitments_key is set, but [identity] machine isn't: every commit \
+                 approval names the machine it is for, so this machine must have a name to check \
+                 it against"
                     .to_string(),
             );
         }
@@ -90,7 +88,7 @@ impl ApprovalsConfig {
 /// file), never from a repository's `.agent-sign.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct IdentityConfig {
-    /// This machine's name, such as "hetzner": agents' principals become
+    /// This machine's name, such as "workstation": agents' principals become
     /// `<tool>.<session8>@<machine>.agents.local`, and the service certifies
     /// only names in that domain. Unset (the default) keeps `@agents.local`.
     /// It must pass [`crate::attribution::check_machine_label`]; an empty
@@ -103,7 +101,7 @@ pub struct IdentityConfig {
     /// refused here (see [`IdentityConfig::check_against`]).
     #[serde(default)]
     pub allowed_agents: Vec<String>,
-    /// People's names, such as "Taylor" or "Dana Example": no agent is ever
+    /// People's names, such as "Alice" or "Dana Example": no agent is ever
     /// certified under one, or under any word of one, whatever
     /// `allowed_agents` says (security review fix round, 31 Oct 2026, M2).
     /// For the people who use this machine and whose names agent-sign can't
@@ -147,7 +145,7 @@ pub fn check_person_name(name: &str) -> Result<(), String> {
         Err(format!(
             "[identity] people lists {name:?}, which isn't a person's name agent-sign can use: \
              use 1 to {MAX_PERSON_NAME_LEN} characters, with at least one letter a-z or digit, \
-             and no quotes, backslashes or control characters (such as \"Taylor\" or \
+             and no quotes, backslashes or control characters (such as \"Alice\" or \
              \"Dana Example\")"
         ))
     }

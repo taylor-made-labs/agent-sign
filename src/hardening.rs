@@ -9,8 +9,8 @@
 //! start, rather than run with keys that other programs can read.
 //!
 //! **Core dumps (every OS).** A crash would otherwise write the whole memory,
-//! keys included, to a core file (the Pi's `core_pattern` is plain `core`, a
-//! file in the working directory). [`disable_core_dumps`] sets both core
+//! keys included, to a core file (some Linux setups write a plain `core` file
+//! in the working directory). [`disable_core_dumps`] sets both core
 //! limits to 0, so no core file is written and the process can't raise the
 //! limit again. A host dump handler that ignores the limit (a piped
 //! `core_pattern`) is covered on Linux by the next step: the kernel doesn't
@@ -21,9 +21,9 @@
 //! same user as agent-signd. On Linux, a process of the same user can read
 //! another's memory through `/proc/<pid>/mem`, or attach to it with `ptrace`
 //! (and so with a debugger), unless something stands in the way:
-//! - Yama's `ptrace_scope = 1` (hetzner's setting) still lets a process read
-//!   its descendants, so whatever started agent-signd can read it;
-//! - a kernel without Yama (the Pi's) lets any process of the user read it.
+//! - Yama's `ptrace_scope = 1` still lets a process read its descendants,
+//!   so whatever started agent-signd can read it;
+//! - a kernel without Yama lets any process of the user read it.
 //!
 //! [`deny_memory_reads`] marks the process non-dumpable
 //! (`prctl(PR_SET_DUMPABLE, 0)`). For a non-dumpable process the kernel
@@ -33,8 +33,7 @@
 //! `PR_GET_DUMPABLE`, so "set" is never assumed. `tests/test_memory_guard.rs`
 //! checks it from outside, with an unprotected program as the control.
 //!
-//! **What this doesn't stop.** root, or anything with `CAP_SYS_PTRACE`; swap
-//! (neither of Taylor's servers has swap today; the Pi's zram is memory); and
+//! **What this doesn't stop.** root, or anything with `CAP_SYS_PTRACE`; swap; and
 //! anything that can replace the agent-signd program or its service
 //! environment before it starts, which in an account shared with agents any
 //! agent can do (the README's accepted gap, closed by running agent-sign as

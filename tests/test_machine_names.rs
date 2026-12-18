@@ -911,8 +911,9 @@ fn the_service_refuses_token_requests_in_another_domain() {
             matches!(granted, Response::TokenIssued { .. }),
             "{kind} for the machine's own domain: {granted:?}"
         );
-        // (A name no session holds: a launched session's own name is refused
-        // to the plain path for that reason first.)
+        // A plain caller in the machine's own domain (not holding a launched
+        // session's name) gets a token for a `claimed` certificate, while
+        // foreign domains are still refused.
         let plain_own = w.token_request(
             kind,
             &repo,
@@ -920,8 +921,8 @@ fn the_service_refuses_token_requests_in_another_domain() {
             &principal(SESSION, "hetzner.agents.local"),
         );
         assert!(
-            matches!(&plain_own, Response::Error { message } if message.contains("launcher")),
-            "{kind} on the plain path got a token or the wrong refusal: {plain_own:?}"
+            matches!(&plain_own, Response::TokenIssued { .. }),
+            "{kind} on the plain path in the machine's own domain should issue a claimed token: {plain_own:?}"
         );
         for foreign in ["pi.agents.local", "agents.local", "x.hetzner.agents.local"] {
             let p = principal(SESSION, foreign);

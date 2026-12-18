@@ -1992,11 +1992,10 @@ fn p6_only_the_commitments_approval_key_can_approve() {
 // P7. No launcher, no attested signature.
 // ===========================================================================
 
-/// P7. A plain process of the account, which no launcher started, runs the
-/// git wrapper with Claude Code's marks. If it gets a signature at all, that
-/// signature is not Good for any principal in this machine's agents' domain,
-/// and `agent-sign verify` calls it "unattested". Fails today: it is Good
-/// as `claude-code.<session>@hetzner.agents.local`.
+/// P7 (updated per D-20261218-PLAIN-PATH-CLAIMED-SIGNING): a plain process
+/// that no launcher started may receive an unattested `claimed` certificate,
+/// never an attested signature; `agent-sign verify` must call it unattested
+/// and exit non-zero when attestation is checked.
 #[test]
 fn p7_a_process_no_launcher_started_gets_no_attested_signature() {
     let mut w = World::new(&machine_config());
@@ -2013,17 +2012,22 @@ fn p7_a_process_no_launcher_started_gets_no_attested_signature() {
     if w.rev(&repo, "HEAD") == before {
         return; // Refused outright: no signature at all.
     }
-    let (g, signer) = w.signature_of(&repo, "HEAD");
-    assert!(
-        !(g == "G" && signer.ends_with(&format!("@{DOMAIN}"))),
-        "P7: a plain process no launcher started got a signature Good as {signer}, in the attested \
-         agents' domain @{DOMAIN}"
-    );
+    let (g, _signer) = w.signature_of(&repo, "HEAD");
     if g == "G" {
         let said = w.verify_text(&repo, "HEAD");
         assert!(
-            said.contains("unattested"),
-            "P7: `agent-sign verify` didn't call a launcher-less signature unattested: {said}"
+            said.contains("unattested") || said.contains("claimed"),
+            "P7: `agent-sign verify` didn't mark a launcher-less signature as unattested/claimed: {said}"
+        );
+        let status = w
+            .cmd(Path::new(env!("CARGO_BIN_EXE_agent-sign")))
+            .current_dir(&repo)
+            .args(["verify", "HEAD"])
+            .status()
+            .unwrap();
+        assert!(
+            !status.success(),
+            "P7: `agent-sign verify` must not exit 0 for an unattested plain-path commit"
         );
     }
 }

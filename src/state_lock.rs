@@ -1,11 +1,8 @@
 //! The service's state lock, and the live authority it records.
 //!
-//! Why (decision D2, the suite PM, 31 Oct 2026; build plan step S5): any
-//! process of the account could start its own `agent-signd` on the same
-//! state folder. Each start used to make a new certificate authority and
-//! write it into the trust files itself, so a second service's signatures
-//! were trusted the moment it started (P3), and two services wrote the same
-//! state (leases, approval nonces) at once.
+//! Why: without an exclusive lock, any process of the same account could start
+//! a second `agent-signd` on the same state folder and write leases or nonces
+//! concurrently.
 //!
 //! Now a service takes an exclusive `flock` on
 //! `~/.agent-sign/agent-signd.lock` ([`StateLock::acquire`]) before it
